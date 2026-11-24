@@ -1,0 +1,557 @@
+-- =====================================================================
+--  SMART LAB ASSET MANAGEMENT — PostgreSQL schema (v2)
+--  Aligned with "Smart Lab UML Guide & Report Draft" (decisions 2026-11-22):
+--    * English names everywhere (code, DB, UML, report)
+--    * checkout_details  -> reservation_items
+--    * reservations.session_id  (undergraduates join instructor-led lab sessions)
+--    * new statuses CHECKED_IN / REPORTED / COMPLETED / CANCELLED
+--    * lab benches are DEVICE assets, assets.breakage_threshold (BR-05)
+--  v2.1 (2026-11-23): seed data only — 18 experiment templates + 23 extra assets
+--                     (no table / column / rule changes; ER diagram unchanged)
+--  Target: PostgreSQL 14+ (Supabase / Neon.tech)        Owner: Member 1 (database.py)
+--  Run:    psql "$DATABASE_URL" -f schema.sql     (re-runnable: drops and recreates)
+--
+--  Division of work between DB and Python:
+--    DB   = last line of defence: types, units, stock >= 0, role / session rules,
+--           status transitions, BR-01 conflict and BR-03 availability checks.
+--    Python (models_patterns.py) = Strategy stock deduction at Check-Out and
+--           Observer alerts; the DB only guarantees the result stays valid.
+-- =====================================================================
+
+BEGIN;
+
+-- ---------------------------------------------------------------------
+-- 0) CLEAN-UP
+-- ---------------------------------------------------------------------
+DROP VIEW  IF EXISTS v_stock_alerts, v_inventory_catalog, v_pending_approvals CASCADE;
+DROP TABLE IF EXISTS feedback_petitions, reservation_items, reservations,
+                     experiment_templates, assets, users CASCADE;
+DROP FUNCTION IF EXISTS fn_available_qty, fn_check_item_availability CASCADE;
+DROP TYPE  IF EXISTS role, asset_category, unit, asset_status, purpose,
+                     reservation_status, feedback_type, feedback_status CASCADE;
+
+-- ---------------------------------------------------------------------
+-- 1) ENUMS (glossary values)
+-- ---------------------------------------------------------------------
+CREATE TYPE role               AS ENUM ('UNDERGRAD', 'GRAD', 'INSTRUCTOR', 'LAB_ADMIN');
+CREATE TYPE asset_category     AS ENUM ('DEVICE', 'GLASSWARE', 'CHEMICAL');
+CREATE TYPE unit               AS ENUM ('PIECE', 'ML');
+CREATE TYPE asset_status       AS ENUM ('ACTIVE', 'MAINTENANCE', 'FAULTY');
+CREATE TYPE purpose            AS ENUM ('COURSE', 'RESEARCH', 'THESIS');
+CREATE TYPE reservation_status AS ENUM ('PENDING_APPROVAL', 'APPROVED', 'CHECKED_IN',
+                                        'REPORTED', 'COMPLETED', 'REJECTED', 'CANCELLED');
+CREATE TYPE feedback_type      AS ENUM ('FAULT_DAMAGE', 'MATERIAL_REQUEST',
+                                        'SUGGESTION_COMPLAINT', 'PETITION');
+CREATE TYPE feedback_status    AS ENUM ('OPEN', 'IN_REVIEW', 'RESOLVED');
+
+-- ---------------------------------------------------------------------
+-- 2) USERS  (single User class with a role attribute, FR-01)
+-- ---------------------------------------------------------------------
+CREATE TABLE users (
+    user_id        SERIAL       PRIMARY KEY,
+    full_name      VARCHAR(100) NOT NULL,
+    school_no      VARCHAR(20)  NOT NULL UNIQUE,          -- login name (student / staff no.)
+    role           role         NOT NULL,
+    department     VARCHAR(100) NOT NULL DEFAULT 'Chemistry',
+    password_hash  CHAR(64)     NOT NULL                   -- SHA-256 hex, never plain text
+);
+COMMENT ON COLUMN users.password_hash IS 'Python: hashlib.sha256(pw.encode()).hexdigest()';
+
+-- ---------------------------------------------------------------------
+-- 3) ASSETS  (devices incl. lab benches, glassware, chemicals — FR-02, BR-04, BR-05)
+-- ---------------------------------------------------------------------
+CREATE TABLE assets (
+    asset_id            SERIAL         PRIMARY KEY,
+    name                VARCHAR(120)   NOT NULL,
+    brand               VARCHAR(80),
+    serial_no           VARCHAR(40)    NOT NULL UNIQUE,    -- encoded in the QR image (FR-07)
+    category            asset_category NOT NULL,
+    unit                unit           NOT NULL,
+    current_stock       NUMERIC(10,2)  NOT NULL DEFAULT 0,
+    critical_threshold  NUMERIC(10,2)  NOT NULL DEFAULT 0,
+    breakage_count      INTEGER        NOT NULL DEFAULT 0,
+    breakage_threshold  INTEGER        NOT NULL DEFAULT 5,
+    photo_url           TEXT,                              -- NULL -> placeholder icon (NFR-04)
+    status              asset_status   NOT NULL DEFAULT 'ACTIVE',
+
+    CONSTRAINT chk_stock_non_negative CHECK (current_stock >= 0),           -- BR-03 / NFR-04
+    CONSTRAINT chk_threshold_non_neg  CHECK (critical_threshold >= 0),
+    CONSTRAINT chk_breakage_non_neg   CHECK (breakage_count >= 0 AND breakage_threshold > 0),
+    CONSTRAINT chk_unit_by_category   CHECK (                                -- BR-04
+        (category = 'CHEMICAL' AND unit = 'ML') OR
+        (category IN ('DEVICE', 'GLASSWARE') AND unit = 'PIECE')),
+    CONSTRAINT chk_piece_is_whole     CHECK (unit = 'ML' OR current_stock = trunc(current_stock)),
+    CONSTRAINT chk_breakage_glassware CHECK (category = 'GLASSWARE' OR breakage_count = 0)
+);
+CREATE INDEX idx_assets_category ON assets (category);
+
+-- ---------------------------------------------------------------------
+-- 4) EXPERIMENT_TEMPLATES  (FR-03)
+-- ---------------------------------------------------------------------
+CREATE TABLE experiment_templates (
+    template_id        SERIAL       PRIMARY KEY,
+    name               VARCHAR(120) NOT NULL UNIQUE,
+    category           VARCHAR(60)  NOT NULL,             -- Analytical, Organic, Physical ...
+    default_materials  JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    CONSTRAINT chk_materials_array CHECK (jsonb_typeof(default_materials) = 'array')
+);
+COMMENT ON COLUMN experiment_templates.default_materials IS
+  'Format: [{"serial_no": "GLS-BUR-50", "qty": 1}, ...]  qty unit comes from assets.unit';
+
+-- ---------------------------------------------------------------------
+-- 5) RESERVATIONS  (lab sessions + individual reservations — FR-04..FR-08, BR-01..BR-07)
+--    Lab session = COURSE reservation created by an INSTRUCTOR with session_id NULL.
+--    Undergraduate reservation = row whose session_id points to such a session.
+-- ---------------------------------------------------------------------
+CREATE TABLE reservations (
+    reservation_id  SERIAL             PRIMARY KEY,
+    user_id         INTEGER            NOT NULL REFERENCES users(user_id) ON DELETE RESTRICT,
+    approved_by     INTEGER            REFERENCES users(user_id) ON DELETE SET NULL,
+    template_id     INTEGER            NOT NULL REFERENCES experiment_templates(template_id) ON DELETE RESTRICT,
+    session_id      INTEGER            REFERENCES reservations(reservation_id) ON DELETE CASCADE,
+    purpose         purpose            NOT NULL,
+    start_time      TIMESTAMPTZ        NOT NULL,
+    end_time        TIMESTAMPTZ        NOT NULL,
+    status          reservation_status NOT NULL DEFAULT 'PENDING_APPROVAL',
+    created_at      TIMESTAMPTZ        NOT NULL DEFAULT now(),
+
+    CONSTRAINT chk_time_order   CHECK (end_time > start_time),
+    CONSTRAINT chk_not_own_sess CHECK (session_id IS NULL OR session_id <> reservation_id)
+);
+CREATE INDEX idx_res_user    ON reservations (user_id);
+CREATE INDEX idx_res_session ON reservations (session_id);
+CREATE INDEX idx_res_status  ON reservations (status);
+CREATE INDEX idx_res_time    ON reservations (start_time, end_time);
+
+-- ---------------------------------------------------------------------
+-- 6) RESERVATION_ITEMS  (composition of Reservation; filled at Check-Out — FR-08, BR-07)
+-- ---------------------------------------------------------------------
+CREATE TABLE reservation_items (
+    item_id         SERIAL        PRIMARY KEY,
+    reservation_id  INTEGER       NOT NULL REFERENCES reservations(reservation_id) ON DELETE CASCADE,
+    asset_id        INTEGER       NOT NULL REFERENCES assets(asset_id) ON DELETE RESTRICT,
+    requested_qty   NUMERIC(10,2) NOT NULL CHECK (requested_qty > 0),
+    used_qty        NUMERIC(10,2)          CHECK (used_qty >= 0),     -- NULL until reported
+    damaged_qty     INTEGER       NOT NULL DEFAULT 0 CHECK (damaged_qty >= 0),
+
+    CONSTRAINT uq_item_per_asset UNIQUE (reservation_id, asset_id)
+);
+CREATE INDEX idx_items_asset ON reservation_items (asset_id);
+
+-- ---------------------------------------------------------------------
+-- 7) FEEDBACK_PETITIONS  (FR-10)
+-- ---------------------------------------------------------------------
+CREATE TABLE feedback_petitions (
+    report_id    SERIAL          PRIMARY KEY,
+    user_id      INTEGER         NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    asset_id     INTEGER         REFERENCES assets(asset_id) ON DELETE SET NULL,
+    type         feedback_type   NOT NULL,
+    title        VARCHAR(150)    NOT NULL,
+    description  TEXT            NOT NULL,
+    status       feedback_status NOT NULL DEFAULT 'OPEN',
+    created_at   TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    CONSTRAINT chk_fault_needs_asset CHECK (type <> 'FAULT_DAMAGE' OR asset_id IS NOT NULL)
+);
+CREATE INDEX idx_feedback_status ON feedback_petitions (status);
+
+-- =====================================================================
+-- BUSINESS-RULE FUNCTIONS & TRIGGERS
+-- =====================================================================
+
+-- BR-03: available = current_stock − qty requested in other overlapping
+--        APPROVED / CHECKED_IN / REPORTED reservations.
+--        A session and its own student reservations are not counted against each other (BR-06).
+--        Python's Asset.is_available() can call:  SELECT fn_available_qty(asset, start, end, res, session)
+CREATE OR REPLACE FUNCTION fn_available_qty(p_asset_id INT, p_start TIMESTAMPTZ, p_end TIMESTAMPTZ,
+                                 p_res_id INT DEFAULT NULL, p_session_id INT DEFAULT NULL)
+RETURNS NUMERIC AS $$
+    SELECT a.current_stock - COALESCE((
+        SELECT SUM(oi.requested_qty)
+        FROM reservation_items oi
+        JOIN reservations o ON o.reservation_id = oi.reservation_id
+        WHERE oi.asset_id = p_asset_id
+          AND o.reservation_id IS DISTINCT FROM p_res_id
+          AND o.status IN ('APPROVED', 'CHECKED_IN', 'REPORTED')
+          AND o.start_time < p_end AND o.end_time > p_start          -- BR-01 half-open overlap
+          AND o.reservation_id IS DISTINCT FROM p_session_id         -- my session's benches
+          AND (p_res_id IS NULL OR o.session_id IS DISTINCT FROM p_res_id)  -- my students
+    ), 0)
+    FROM assets a WHERE a.asset_id = p_asset_id;
+$$ LANGUAGE sql STABLE;
+
+-- One item check used at item insert AND again at approval time (BR-06).
+CREATE OR REPLACE FUNCTION fn_check_item_availability(p_res_id INT, p_asset_id INT, p_qty NUMERIC,
+                                           p_start TIMESTAMPTZ, p_end TIMESTAMPTZ, p_session_id INT)
+RETURNS void AS $$
+DECLARE
+    a assets%ROWTYPE;
+    v_avail NUMERIC;
+BEGIN
+    SELECT * INTO a FROM assets WHERE asset_id = p_asset_id;
+
+    IF a.status <> 'ACTIVE' THEN                                       -- FR-04 / BR-03
+        RAISE EXCEPTION 'Asset "%" cannot be reserved (status %)', a.name, a.status;
+    END IF;
+    IF a.unit = 'PIECE' AND p_qty <> trunc(p_qty) THEN                  -- BR-04
+        RAISE EXCEPTION 'Asset "%" is counted in whole pieces', a.name;
+    END IF;
+
+    v_avail := fn_available_qty(p_asset_id, p_start, p_end, p_res_id, p_session_id);
+    IF p_qty > v_avail THEN
+        IF a.category = 'DEVICE' THEN                                   -- BR-01 / FR-05 / FR-11
+            RAISE EXCEPTION 'Time conflict: "%" is already reserved in this time range', a.name;
+        ELSE                                                            -- BR-03 overbooking
+            RAISE EXCEPTION 'Insufficient stock for "%": requested %, available % %',
+                            a.name, p_qty, v_avail, a.unit;
+        END IF;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Item trigger: availability check while the reservation is still being planned.
+CREATE OR REPLACE FUNCTION trg_fn_item_rules() RETURNS trigger AS $$
+DECLARE r reservations%ROWTYPE;
+BEGIN
+    SELECT * INTO r FROM reservations WHERE reservation_id = NEW.reservation_id;
+
+    IF TG_OP = 'INSERT' OR NEW.requested_qty <> OLD.requested_qty OR NEW.asset_id <> OLD.asset_id THEN
+        IF r.status NOT IN ('PENDING_APPROVAL', 'APPROVED') THEN
+            RAISE EXCEPTION 'Items can only be changed before Check-In (status %)', r.status;
+        END IF;
+        PERFORM fn_check_item_availability(r.reservation_id, NEW.asset_id, NEW.requested_qty,
+                                           r.start_time, r.end_time, r.session_id);
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_item_rules
+BEFORE INSERT OR UPDATE ON reservation_items
+FOR EACH ROW EXECUTE FUNCTION trg_fn_item_rules();
+
+-- Reservation trigger: roles, sessions, approval and status transitions.
+CREATE OR REPLACE FUNCTION trg_fn_reservation_rules() RETURNS trigger AS $$
+DECLARE
+    v_role      role;
+    v_appr_role role;
+    s           reservations%ROWTYPE;   -- the lab session (if any)
+    it          RECORD;
+BEGIN
+    SELECT u.role INTO v_role FROM users u WHERE u.user_id = NEW.user_id;
+
+    IF NEW.session_id IS NOT NULL THEN
+        SELECT * INTO s FROM reservations WHERE reservation_id = NEW.session_id;
+    END IF;
+
+    -- ---- FR-06 / BR-06: who may create what ----------------------------------
+    IF NEW.session_id IS NULL AND NEW.purpose = 'COURSE' AND v_role <> 'INSTRUCTOR' THEN
+        RAISE EXCEPTION 'Only instructors can create lab sessions (COURSE)';
+    END IF;
+    IF v_role = 'UNDERGRAD' THEN
+        IF NEW.session_id IS NULL THEN
+            RAISE EXCEPTION 'Undergraduates can only reserve inside an instructor-led lab session';
+        END IF;
+        NEW.purpose := 'COURSE';
+    END IF;
+    IF NEW.session_id IS NOT NULL THEN
+        IF s.session_id IS NOT NULL OR s.purpose <> 'COURSE' THEN
+            RAISE EXCEPTION 'session_id must point to a lab session (COURSE reservation)';
+        END IF;
+        IF TG_OP = 'INSERT' AND s.status NOT IN ('APPROVED', 'CHECKED_IN') THEN
+            RAISE EXCEPTION 'Lab session #% is not open for joining (status %)', s.reservation_id, s.status;
+        END IF;
+        IF NEW.start_time < s.start_time OR NEW.end_time > s.end_time THEN
+            RAISE EXCEPTION 'Reservation must lie within the session time range';
+        END IF;
+    END IF;
+
+    -- ---- Initial status --------------------------------------------------------
+    IF TG_OP = 'INSERT' THEN
+        IF v_role = 'UNDERGRAD' THEN
+            NEW.status := 'PENDING_APPROVAL';
+            NEW.approved_by := NULL;
+        ELSIF NEW.status = 'PENDING_APPROVAL' THEN
+            NEW.status := 'APPROVED';                   -- GRAD / INSTRUCTOR: direct
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- ---- UPDATE: approver ------------------------------------------------------
+    IF NEW.approved_by IS NOT NULL THEN
+        SELECT u.role INTO v_appr_role FROM users u WHERE u.user_id = NEW.approved_by;
+        IF v_appr_role <> 'INSTRUCTOR' THEN
+            RAISE EXCEPTION 'approved_by must be an INSTRUCTOR (got %)', v_appr_role;
+        END IF;
+        IF NEW.session_id IS NOT NULL AND NEW.approved_by <> s.user_id THEN
+            RAISE EXCEPTION 'Only the session''s instructor can approve this request';
+        END IF;
+    END IF;
+
+    IF NEW.status = OLD.status THEN
+        RETURN NEW;
+    END IF;
+
+    -- ---- UPDATE: allowed status transitions (BR-02, BR-07) --------------------
+    IF NOT (
+        (OLD.status = 'PENDING_APPROVAL' AND NEW.status IN ('APPROVED', 'REJECTED', 'CANCELLED')) OR
+        (OLD.status = 'APPROVED'         AND NEW.status IN ('CHECKED_IN', 'CANCELLED'))           OR
+        (OLD.status = 'CHECKED_IN'       AND NEW.status IN ('REPORTED', 'COMPLETED', 'CANCELLED')) OR
+        (OLD.status = 'REPORTED'         AND NEW.status = 'COMPLETED')
+    ) THEN
+        RAISE EXCEPTION 'Invalid status transition % -> %', OLD.status, NEW.status;
+    END IF;
+
+    IF OLD.status = 'PENDING_APPROVAL' AND NEW.status IN ('APPROVED', 'REJECTED')
+       AND NEW.approved_by IS NULL THEN
+        RAISE EXCEPTION 'Approve / reject needs approved_by (the session instructor)';
+    END IF;
+
+    -- BR-06: conflict and stock checks run again at approval time
+    IF NEW.status = 'APPROVED' THEN
+        FOR it IN SELECT asset_id, requested_qty FROM reservation_items
+                  WHERE reservation_id = NEW.reservation_id LOOP
+            PERFORM fn_check_item_availability(NEW.reservation_id, it.asset_id, it.requested_qty,
+                                               NEW.start_time, NEW.end_time, NEW.session_id);
+        END LOOP;
+    END IF;
+
+    -- BR-02 / FR-07: a student can check in only after the instructor opened the session
+    IF NEW.status = 'CHECKED_IN' AND NEW.session_id IS NOT NULL AND s.status <> 'CHECKED_IN' THEN
+        RAISE EXCEPTION 'The instructor has not opened (checked in) the session yet';
+    END IF;
+
+    -- BR-07: REPORTED only for session members; their COMPLETED comes from the
+    --        instructor's combined confirmation, which completes the session itself.
+    IF NEW.status = 'REPORTED' AND NEW.session_id IS NULL THEN
+        RAISE EXCEPTION 'Reservations without a session are checked out directly (COMPLETED)';
+    END IF;
+    IF NEW.status = 'COMPLETED' AND NEW.session_id IS NOT NULL
+       AND OLD.status <> 'REPORTED' THEN
+        RAISE EXCEPTION 'A session member must report before the combined Check-Out';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_reservation_rules
+BEFORE INSERT OR UPDATE ON reservations
+FOR EACH ROW EXECUTE FUNCTION trg_fn_reservation_rules();
+
+-- =====================================================================
+-- VIEWS
+-- =====================================================================
+
+-- FR-09 / BR-05: data behind the Observer "Order / Restock Required" panel
+CREATE VIEW v_stock_alerts AS
+SELECT asset_id, name, category, 'LOW_STOCK' AS alert_type,
+       format('Stock %s %s (threshold %s)', current_stock, unit, critical_threshold) AS message
+FROM assets
+WHERE category IN ('GLASSWARE', 'CHEMICAL') AND current_stock <= critical_threshold
+UNION ALL
+SELECT asset_id, name, category, 'BREAKAGE',
+       format('%s broken (threshold %s)', breakage_count, breakage_threshold)
+FROM assets
+WHERE category = 'GLASSWARE' AND breakage_count >= breakage_threshold
+UNION ALL
+SELECT asset_id, name, category, 'OUT_OF_SERVICE', format('Status: %s', status)
+FROM assets
+WHERE status <> 'ACTIVE';
+
+-- FR-02: visual inventory cards
+CREATE VIEW v_inventory_catalog AS
+SELECT a.*,
+       (a.category <> 'DEVICE' AND a.current_stock <= a.critical_threshold) AS is_low_stock,
+       ROUND(a.breakage_count::numeric / a.breakage_threshold, 2)            AS fragility_index
+FROM assets a;
+
+-- FR-06: instructor approval list (filter by instructor_id in the UI)
+CREATE VIEW v_pending_approvals AS
+SELECT r.reservation_id, s.user_id AS instructor_id, s.reservation_id AS session_id,
+       u.full_name AS student, u.school_no, t.name AS template,
+       r.start_time, r.end_time,
+       (SELECT string_agg(a.name, ', ') FROM reservation_items i JOIN assets a USING (asset_id)
+         WHERE i.reservation_id = r.reservation_id AND a.category = 'DEVICE') AS bench_devices
+FROM reservations r
+JOIN reservations s          ON s.reservation_id = r.session_id
+JOIN users u                 ON u.user_id = r.user_id
+JOIN experiment_templates t  ON t.template_id = r.template_id
+WHERE r.status = 'PENDING_APPROVAL'
+ORDER BY r.start_time;
+
+-- =====================================================================
+-- SEED DATA  (persona & scenario from Report Section 4.5) — every password: 1234
+-- =====================================================================
+INSERT INTO users (full_name, school_no, role, department, password_hash) VALUES
+ ('Ayşe Yılmaz',        '220101001', 'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
+ ('Can Arslan',         '220101002', 'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
+ ('Zeynep Demir',       'GR2401005', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Prof. Dr. Elif Kaya','IN0001',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Dr. Ali Şahin',      'IN0002',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Mehmet Öztürk',      'LA0001',    'LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'));
+
+INSERT INTO assets (name, brand, serial_no, category, unit, current_stock, critical_threshold,
+                    breakage_count, breakage_threshold, status) VALUES
+ -- lab benches (DEVICE)                                                       ids 1-6
+ ('Lab Bench 1', NULL, 'BNC-01', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Lab Bench 2', NULL, 'BNC-02', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Lab Bench 3', NULL, 'BNC-03', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Lab Bench 4', NULL, 'BNC-04', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Lab Bench 5', NULL, 'BNC-05', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Lab Bench 6', NULL, 'BNC-06', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ -- devices                                                                    ids 7-11
+ ('Analytical Balance',      'Sartorius',      'DEV-BAL-001', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('pH Meter',                'Mettler Toledo', 'DEV-PHM-001', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('UV-Vis Spectrophotometer','Shimadzu',       'DEV-UVV-001', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Magnetic Stirrer',        'IKA',            'DEV-MST-001', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Rotary Evaporator',       'Heidolph',       'DEV-ROT-001', 'DEVICE', 'PIECE', 1, 0, 0, 5, 'MAINTENANCE'),
+ -- glassware                                                                  ids 12-16
+ ('Burette 50 ml',           'Isolab', 'GLS-BUR-50',  'GLASSWARE', 'PIECE', 20,  5, 2, 6, 'ACTIVE'),
+ ('Erlenmeyer Flask 250 ml', 'Duran',  'GLS-ERL-250', 'GLASSWARE', 'PIECE', 40, 10, 4, 8, 'ACTIVE'),
+ ('Beaker 100 ml',           'Duran',  'GLS-BKR-100', 'GLASSWARE', 'PIECE',  6,  8, 7, 8, 'ACTIVE'),
+ ('Volumetric Flask 100 ml', 'Isolab', 'GLS-VOL-100', 'GLASSWARE', 'PIECE', 15,  5, 1, 5, 'ACTIVE'),
+ ('Reflux Condenser',        'Duran',  'GLS-CND-001', 'GLASSWARE', 'PIECE',  8,  3, 5, 5, 'ACTIVE'),
+ -- chemicals (HCl matches US-04: threshold 300 ml, stock 320 ml)              ids 17-22
+ ('Hydrochloric Acid 0.1 M', 'Merck',         'CHM-HCL-01',  'CHEMICAL', 'ML', 320,  300, 0, 5, 'ACTIVE'),
+ ('Sodium Hydroxide 0.1 M',  'Sigma-Aldrich', 'CHM-NAOH-01', 'CHEMICAL', 'ML', 1500, 500, 0, 5, 'ACTIVE'),
+ ('Phenolphthalein Solution','Merck',         'CHM-PHP-01',  'CHEMICAL', 'ML', 250,   50, 0, 5, 'ACTIVE'),
+ ('Salicylic Acid Solution', 'Sigma-Aldrich', 'CHM-SAL-01',  'CHEMICAL', 'ML', 1000, 200, 0, 5, 'ACTIVE'),
+ ('Acetic Anhydride',        'Merck',         'CHM-ACA-01',  'CHEMICAL', 'ML', 800,  150, 0, 5, 'ACTIVE'),
+ ('Ethyl Acetate',           'Merck',         'CHM-ETA-01',  'CHEMICAL', 'ML', 2000, 300, 0, 5, 'ACTIVE');
+
+-- v2.1: extra assets used by experiment templates 7–18 (ids 23-45; ids 1-22 unchanged)
+INSERT INTO assets (name, brand, serial_no, category, unit, current_stock, critical_threshold,
+                    breakage_count, breakage_threshold, status) VALUES
+ -- devices                                                                    ids 23-26
+ ('Hot Plate',                    'IKA',           'DEV-HPL-001', 'DEVICE',    'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Melting Point Apparatus',      'Stuart',        'DEV-MPA-001', 'DEVICE',    'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Conductivity Meter',           'Hanna',         'DEV-CON-001', 'DEVICE',    'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ ('Centrifuge',                   'Hettich',       'DEV-CEN-001', 'DEVICE',    'PIECE', 1, 0, 0, 5, 'ACTIVE'),
+ -- glassware                                                                  ids 27-34
+ ('Thermometer (-10 to 110 °C)',  'Isolab',        'GLS-THM-001', 'GLASSWARE', 'PIECE', 12, 4, 1, 4, 'ACTIVE'),
+ ('Glass Funnel 75 mm',           'Isolab',        'GLS-FUN-75',  'GLASSWARE', 'PIECE', 15, 4, 0, 5, 'ACTIVE'),
+ ('Büchner Funnel',               'Duran',         'GLS-BUC-001', 'GLASSWARE', 'PIECE',  6, 2, 0, 3, 'ACTIVE'),
+ ('Test Tube',                    'Isolab',        'GLS-TTB-001', 'GLASSWARE', 'PIECE', 100, 20, 3, 15, 'ACTIVE'),
+ ('Watch Glass',                  'Isolab',        'GLS-WGL-001', 'GLASSWARE', 'PIECE', 20, 5, 0, 5, 'ACTIVE'),
+ ('Graduated Cylinder 100 ml',    'Duran',         'GLS-CYL-100', 'GLASSWARE', 'PIECE', 15, 4, 1, 5, 'ACTIVE'),
+ ('Volumetric Pipette 10 ml',     'Isolab',        'GLS-PIP-10',  'GLASSWARE', 'PIECE', 25, 6, 2, 6, 'ACTIVE'),
+ ('Round-Bottom Flask 250 ml',    'Duran',         'GLS-RBF-250', 'GLASSWARE', 'PIECE', 10, 3, 0, 4, 'ACTIVE'),
+ -- chemicals                                                                  ids 35-45
+ ('Potassium Permanganate 0.02 M','Merck',         'CHM-KMN-01',  'CHEMICAL',  'ML', 1000, 200, 0, 5, 'ACTIVE'),
+ ('Oxalic Acid 0.05 M',           'Sigma-Aldrich', 'CHM-OXA-01',  'CHEMICAL',  'ML', 800,  150, 0, 5, 'ACTIVE'),
+ ('Sulfuric Acid 1 M',            'Merck',         'CHM-H2SO4-01','CHEMICAL',  'ML', 1000, 200, 0, 5, 'ACTIVE'),
+ ('Ethanol 96%',                  'Merck',         'CHM-ETH-01',  'CHEMICAL',  'ML', 2500, 400, 0, 5, 'ACTIVE'),
+ ('n-Hexane',                     'Sigma-Aldrich', 'CHM-HEX-01',  'CHEMICAL',  'ML', 1000, 150, 0, 5, 'ACTIVE'),
+ ('Potassium Chloride 0.1 M',     'Merck',         'CHM-KCL-01',  'CHEMICAL',  'ML', 1500, 300, 0, 5, 'ACTIVE'),
+ ('Silver Nitrate 0.1 M',         'Sigma-Aldrich', 'CHM-AGN-01',  'CHEMICAL',  'ML', 300,  100, 0, 5, 'ACTIVE'),
+ ('Sodium Chloride 0.1 M',        'Merck',         'CHM-NACL-01', 'CHEMICAL',  'ML', 1500, 300, 0, 5, 'ACTIVE'),
+ ('Sodium Thiosulfate 0.1 M',     'Merck',         'CHM-THI-01',  'CHEMICAL',  'ML', 1000, 200, 0, 5, 'ACTIVE'),
+ ('Starch Indicator 1%',          'Merck',         'CHM-STA-01',  'CHEMICAL',  'ML', 200,  40,  0, 5, 'ACTIVE'),
+ ('Copper(II) Sulfate 0.5 M',     'Sigma-Aldrich', 'CHM-CUS-01',  'CHEMICAL',  'ML', 1200, 200, 0, 5, 'ACTIVE');
+
+INSERT INTO experiment_templates (name, category, default_materials) VALUES
+ ('Acid–Base Titration', 'Analytical', '[
+    {"serial_no":"GLS-BUR-50","qty":1},{"serial_no":"GLS-ERL-250","qty":3},
+    {"serial_no":"CHM-HCL-01","qty":50},{"serial_no":"CHM-NAOH-01","qty":60},
+    {"serial_no":"CHM-PHP-01","qty":2}]'),
+ ('Organic Synthesis (Aspirin)', 'Organic', '[
+    {"serial_no":"GLS-VOL-100","qty":1},{"serial_no":"GLS-CND-001","qty":1},
+    {"serial_no":"CHM-SAL-01","qty":40},{"serial_no":"CHM-ACA-01","qty":10},
+    {"serial_no":"DEV-BAL-001","qty":1}]'),
+ ('pH Measurement and Buffer Preparation', 'Physical', '[
+    {"serial_no":"GLS-BKR-100","qty":4},{"serial_no":"CHM-HCL-01","qty":20},
+    {"serial_no":"CHM-NAOH-01","qty":20},{"serial_no":"DEV-PHM-001","qty":1}]'),
+ ('UV-Vis Spectrophotometric Analysis', 'Analytical', '[
+    {"serial_no":"GLS-VOL-100","qty":5},{"serial_no":"DEV-UVV-001","qty":1}]'),
+ ('Liquid–Liquid Extraction', 'Organic', '[
+    {"serial_no":"GLS-ERL-250","qty":2},{"serial_no":"CHM-ETA-01","qty":100},
+    {"serial_no":"DEV-ROT-001","qty":1}]'),
+ ('Gravimetric Analysis', 'Analytical', '[
+    {"serial_no":"GLS-BKR-100","qty":2},{"serial_no":"DEV-BAL-001","qty":1}]'),
+ -- v2.1: templates 7–18 (Master Plan asks for 15–20 experiment types)
+ ('Redox Titration (Permanganometry)', 'Analytical', '[
+    {"serial_no":"GLS-BUR-50","qty":1},{"serial_no":"GLS-ERL-250","qty":3},
+    {"serial_no":"GLS-THM-001","qty":1},{"serial_no":"CHM-KMN-01","qty":40},
+    {"serial_no":"CHM-OXA-01","qty":30},{"serial_no":"CHM-H2SO4-01","qty":20},
+    {"serial_no":"DEV-HPL-001","qty":1}]'),
+ ('Precipitation Titration (Mohr Method)', 'Analytical', '[
+    {"serial_no":"GLS-BUR-50","qty":1},{"serial_no":"GLS-ERL-250","qty":3},
+    {"serial_no":"GLS-PIP-10","qty":1},{"serial_no":"CHM-AGN-01","qty":30},
+    {"serial_no":"CHM-NACL-01","qty":30}]'),
+ ('Iodometric Titration', 'Analytical', '[
+    {"serial_no":"GLS-BUR-50","qty":1},{"serial_no":"GLS-ERL-250","qty":3},
+    {"serial_no":"GLS-PIP-10","qty":1},{"serial_no":"CHM-THI-01","qty":40},
+    {"serial_no":"CHM-STA-01","qty":2},{"serial_no":"CHM-H2SO4-01","qty":10}]'),
+ ('Centrifugation and Precipitate Separation', 'Analytical', '[
+    {"serial_no":"GLS-TTB-001","qty":4},{"serial_no":"CHM-CUS-01","qty":10},
+    {"serial_no":"CHM-NAOH-01","qty":10},{"serial_no":"DEV-CEN-001","qty":1}]'),
+ ('Recrystallization', 'Organic', '[
+    {"serial_no":"GLS-BKR-100","qty":2},{"serial_no":"GLS-BUC-001","qty":1},
+    {"serial_no":"GLS-WGL-001","qty":1},{"serial_no":"CHM-ETH-01","qty":50},
+    {"serial_no":"DEV-HPL-001","qty":1}]'),
+ ('Thin-Layer Chromatography (TLC)', 'Organic', '[
+    {"serial_no":"GLS-TTB-001","qty":4},{"serial_no":"GLS-WGL-001","qty":1},
+    {"serial_no":"CHM-HEX-01","qty":20},{"serial_no":"CHM-ETA-01","qty":10}]'),
+ ('Simple Distillation', 'Organic', '[
+    {"serial_no":"GLS-RBF-250","qty":1},{"serial_no":"GLS-CND-001","qty":1},
+    {"serial_no":"GLS-THM-001","qty":1},{"serial_no":"GLS-CYL-100","qty":1},
+    {"serial_no":"CHM-ETH-01","qty":100},{"serial_no":"DEV-HPL-001","qty":1}]'),
+ ('Melting Point Determination', 'Organic', '[
+    {"serial_no":"GLS-TTB-001","qty":2},{"serial_no":"GLS-WGL-001","qty":1},
+    {"serial_no":"DEV-MPA-001","qty":1}]'),
+ ('Conductivity Measurement of Electrolytes', 'Physical', '[
+    {"serial_no":"GLS-BKR-100","qty":3},{"serial_no":"GLS-CYL-100","qty":1},
+    {"serial_no":"CHM-KCL-01","qty":100},{"serial_no":"DEV-CON-001","qty":1}]'),
+ ('Heat of Neutralization (Calorimetry)', 'Physical', '[
+    {"serial_no":"GLS-BKR-100","qty":2},{"serial_no":"GLS-THM-001","qty":1},
+    {"serial_no":"GLS-CYL-100","qty":1},{"serial_no":"CHM-HCL-01","qty":50},
+    {"serial_no":"CHM-NAOH-01","qty":50}]'),
+ ('Density Determination of Solutions', 'Physical', '[
+    {"serial_no":"GLS-PIP-10","qty":1},{"serial_no":"GLS-BKR-100","qty":2},
+    {"serial_no":"CHM-NACL-01","qty":50},{"serial_no":"DEV-BAL-001","qty":1}]'),
+ ('Crystallization of Copper(II) Sulfate', 'Inorganic', '[
+    {"serial_no":"GLS-BKR-100","qty":2},{"serial_no":"GLS-FUN-75","qty":1},
+    {"serial_no":"GLS-WGL-001","qty":1},{"serial_no":"CHM-CUS-01","qty":100},
+    {"serial_no":"DEV-HPL-001","qty":1}]');
+
+-- #1  Prof. Kaya's lab session, Thursday 14:00–16:00, Lab Benches 1–6 (-> APPROVED)
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time)
+VALUES (4, 1, 'COURSE', '2026-11-26 14:00+03', '2026-11-26 16:00+03');
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty)
+SELECT 1, asset_id, 1 FROM assets WHERE serial_no LIKE 'BNC-%';
+
+-- #2  Ayşe joins the session at Lab Bench 2 (-> PENDING_APPROVAL), then Prof. Kaya approves
+INSERT INTO reservations (user_id, template_id, session_id, purpose, start_time, end_time)
+VALUES (1, 1, 1, 'COURSE', '2026-11-26 14:00+03', '2026-11-26 16:00+03');
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty) VALUES
+ (2, 2, 1), (2, 12, 1), (2, 13, 3), (2, 17, 50), (2, 18, 60), (2, 19, 2);
+UPDATE reservations SET status = 'APPROVED', approved_by = 4 WHERE reservation_id = 2;
+
+-- #3  Can joins the same session at Lab Bench 3 (still waiting for approval)
+INSERT INTO reservations (user_id, template_id, session_id, purpose, start_time, end_time)
+VALUES (2, 1, 1, 'COURSE', '2026-11-26 14:00+03', '2026-11-26 16:00+03');
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty) VALUES
+ (3, 3, 1), (3, 12, 1), (3, 13, 3), (3, 17, 50), (3, 18, 60), (3, 19, 2);
+
+-- #4  Zeynep (GRAD) books the UV-Vis for her thesis 14:00–16:00 (US-02 baseline)
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time)
+VALUES (3, 4, 'THESIS', '2026-11-26 14:00+03', '2026-11-26 16:00+03');
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty) VALUES (4, 9, 1), (4, 15, 5);
+
+-- #5  Zeynep's finished research run last week (direct Check-Out, no session)
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time)
+VALUES (3, 2, 'RESEARCH', '2026-11-20 13:00+03', '2026-11-20 15:00+03');
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty) VALUES
+ (5, 15, 1), (5, 16, 1), (5, 20, 40), (5, 21, 10), (5, 7, 1);
+UPDATE reservations SET status = 'CHECKED_IN' WHERE reservation_id = 5;
+UPDATE reservation_items SET used_qty = requested_qty WHERE reservation_id = 5;
+UPDATE reservation_items SET used_qty = 38 WHERE reservation_id = 5 AND asset_id = 20;
+UPDATE reservation_items SET damaged_qty = 1 WHERE reservation_id = 5 AND asset_id = 16;
+UPDATE reservations SET status = 'COMPLETED' WHERE reservation_id = 5;
+
+INSERT INTO feedback_petitions (user_id, asset_id, type, title, description, status) VALUES
+ (3, 11,   'FAULT_DAMAGE',         'Rotary evaporator vacuum leak', 'Vacuum does not go below 200 mbar; the seal should be checked.', 'IN_REVIEW'),
+ (4, NULL, 'MATERIAL_REQUEST',     'New chemical: KMnO4',           '500 g potassium permanganate for next term''s redox experiments.', 'OPEN'),
+ (1, NULL, 'SUGGESTION_COMPLAINT', 'Broken burettes at bench 4',    'Burettes at bench 4 are often cracked when the session starts.', 'OPEN');
+
+COMMIT;

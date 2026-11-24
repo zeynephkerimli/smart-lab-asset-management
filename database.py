@@ -1,0 +1,592 @@
+"""
+database.py — Data access layer (Member 1)
+==========================================
+Smart Lab Asset Management System
+
+The ONLY module that talks to PostgreSQL (Report Section 7.3: entity classes in
+models_patterns.py contain no SQL; they call this module).
+
+* Matches schema.sql v2 (tables: users, assets, experiment_templates,
+  reservations, reservation_items, feedback_petitions).
+* Every public method returns plain dicts / lists of dicts, so the UI and the
+  business layer never see cursors or SQL.
+* Business-rule violations raised by the database triggers (time conflict,
+  insufficient stock, missing approval ...) are re-raised as DatabaseError with
+  a short, user-readable message that the UI can show directly.
+
+Setup
+-----
+    pip install psycopg2-binary
+    # Windows (PowerShell):  $env:DATABASE_URL="postgresql://user:pass@host/db?sslmode=require"
+    # macOS / Linux:         export DATABASE_URL="postgresql://user:pass@host/db?sslmode=require"
+    python database.py            # connection test + schema check
+
+    from database import get_db
+    db = get_db()
+    user = db.authenticate("220101001", "1234")
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+SCHEMA_FILE = Path(__file__).with_name("schema.sql")
+
+# Statuses in which a reservation still blocks a device / stock (BR-01, BR-03)
+ACTIVE_STATUSES = ("APPROVED", "CHECKED_IN", "REPORTED")
+
+# Columns the Lab Admin may change through add_asset / update_asset
+ASSET_COLUMNS = (
+    "name", "brand", "serial_no", "category", "unit", "current_stock",
+    "critical_threshold", "breakage_count", "breakage_threshold", "photo_url", "status",
+)
+
+
+class DatabaseError(Exception):
+    """A database or business-rule error with a message safe to show in the UI."""
+
+
+def _clean_message(exc: Exception) -> str:
+    """Turn a psycopg2 error into one readable line (drops CONTEXT / DETAIL lines)."""
+    diag = getattr(exc, "diag", None)
+    msg = getattr(diag, "message_primary", None) or str(exc)
+    msg = msg.strip().splitlines()[0] if msg.strip() else "Unknown database error"
+    if msg.startswith("ERROR:"):
+        msg = msg[len("ERROR:"):].strip()
+    if "chk_stock_non_negative" in msg:
+        return "Stock cannot go below 0: the entered amount is larger than the current stock."
+    if "duplicate key" in msg:
+        return "This record already exists (a unique value such as school_no or serial_no is taken)."
+    return msg
+
+
+def hash_password(password: str) -> str:
+    """SHA-256 hex digest, the format stored in users.password_hash."""
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+class Database:
+    """Thin wrapper around one psycopg2 connection to the shared cloud database."""
+
+    def __init__(self, dsn: Optional[str] = None, connect_timeout: int = 10):
+        self.dsn = dsn or os.getenv("DATABASE_URL")
+        if not self.dsn:
+            raise DatabaseError(
+                "DATABASE_URL is not set. Copy the connection string from Supabase / Neon "
+                "and set it as an environment variable."
+            )
+        self.connect_timeout = connect_timeout
+        self._conn = None
+
+    # ------------------------------------------------------------------
+    # Connection & transaction helpers
+    # ------------------------------------------------------------------
+    def _connection(self):
+        if self._conn is None or self._conn.closed:
+            try:
+                # UTF-8 always: Turkish names (ş, ı, ö) and symbols like "—" in schema.sql
+                self._conn = psycopg2.connect(self.dsn, connect_timeout=self.connect_timeout,
+                                              client_encoding="UTF8")
+            except psycopg2.Error as exc:
+                raise DatabaseError(f"Cannot connect to the database: {_clean_message(exc)}") from exc
+        return self._conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        """All statements inside the block commit together or roll back together."""
+        conn = self._connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        try:
+            yield cur
+            conn.commit()
+        except psycopg2.Error as exc:
+            conn.rollback()
+            raise DatabaseError(_clean_message(exc)) from exc
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+
+    def _all(self, sql: str, params: Iterable = ()) -> list[dict]:
+        with self.transaction() as cur:
+            cur.execute(sql, tuple(params))
+            return [dict(r) for r in cur.fetchall()]
+
+    def _one(self, sql: str, params: Iterable = ()) -> Optional[dict]:
+        with self.transaction() as cur:
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def close(self) -> None:
+        if self._conn is not None and not self._conn.closed:
+            self._conn.close()
+
+    def init_schema(self, path: Path | str = SCHEMA_FILE) -> None:
+        """Drop and recreate all tables + seed data from schema.sql (development only!)."""
+        sql = Path(path).read_text(encoding="utf-8")
+        conn = self._connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql)          # schema.sql has its own BEGIN / COMMIT
+            conn.commit()
+        except psycopg2.Error as exc:
+            conn.rollback()
+            raise DatabaseError(_clean_message(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Users — FR-01
+    # ------------------------------------------------------------------
+    def authenticate(self, school_no: str, password: str) -> Optional[dict]:
+        """Return the user (without password) or None if the credentials are wrong."""
+        return self._one(
+            """SELECT user_id, full_name, school_no, role, department
+               FROM users WHERE school_no = %s AND password_hash = %s""",
+            (school_no.strip(), hash_password(password)),
+        )
+
+    def get_user(self, user_id: int) -> Optional[dict]:
+        return self._one(
+            "SELECT user_id, full_name, school_no, role, department FROM users WHERE user_id = %s",
+            (user_id,),
+        )
+
+    # ------------------------------------------------------------------
+    # Assets / inventory catalogue — FR-02, Lab Admin inventory management
+    # ------------------------------------------------------------------
+    def get_assets(self, category: Optional[str] = None) -> list[dict]:
+        """Catalogue cards incl. is_low_stock and fragility_index (v_inventory_catalog)."""
+        sql = "SELECT * FROM v_inventory_catalog"
+        params: tuple = ()
+        if category:
+            sql += " WHERE category = %s"
+            params = (category,)
+        return self._all(sql + " ORDER BY category, name", params)
+
+    def get_asset(self, asset_id: int) -> Optional[dict]:
+        return self._one("SELECT * FROM v_inventory_catalog WHERE asset_id = %s", (asset_id,))
+
+    def get_asset_by_serial(self, serial_no: str) -> Optional[dict]:
+        """Used by the QR / serial-number Check-In verification (FR-07)."""
+        return self._one("SELECT * FROM v_inventory_catalog WHERE serial_no = %s", (serial_no.strip(),))
+
+    def get_assets_by_ids(self, asset_ids: Iterable[int]) -> list[dict]:
+        ids = list(asset_ids)
+        if not ids:
+            return []
+        return self._all("SELECT * FROM v_inventory_catalog WHERE asset_id = ANY(%s)", (ids,))
+
+    def add_asset(self, **fields: Any) -> dict:
+        cols = [c for c in ASSET_COLUMNS if c in fields]
+        unknown = set(fields) - set(ASSET_COLUMNS)
+        if unknown:
+            raise DatabaseError(f"Unknown asset field(s): {', '.join(sorted(unknown))}")
+        sql = (f"INSERT INTO assets ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) "
+               "RETURNING *")
+        return self._one(sql, [fields[c] for c in cols])
+
+    def update_asset(self, asset_id: int, **fields: Any) -> dict:
+        unknown = set(fields) - set(ASSET_COLUMNS)
+        if unknown or not fields:
+            raise DatabaseError(f"Invalid asset update fields: {', '.join(sorted(unknown)) or 'none'}")
+        sets = ", ".join(f"{c} = %s" for c in fields)
+        row = self._one(f"UPDATE assets SET {sets} WHERE asset_id = %s RETURNING *",
+                        [*fields.values(), asset_id])
+        if row is None:
+            raise DatabaseError(f"Asset #{asset_id} not found")
+        return row
+
+    def set_asset_status(self, asset_id: int, status: str) -> dict:
+        """ACTIVE / MAINTENANCE / FAULTY."""
+        return self.update_asset(asset_id, status=status)
+
+    def get_available_qty(self, asset_id: int, start: datetime, end: datetime,
+                          reservation_id: Optional[int] = None,
+                          session_id: Optional[int] = None) -> float:
+        """BR-03: current stock minus quantities reserved in overlapping active reservations."""
+        row = self._one("SELECT fn_available_qty(%s, %s, %s, %s, %s) AS qty",
+                        (asset_id, start, end, reservation_id, session_id))
+        return float(row["qty"]) if row and row["qty"] is not None else 0.0
+
+    def get_free_benches(self, start: datetime, end: datetime,
+                         session_id: Optional[int] = None) -> list[dict]:
+        """FR-11: lab benches (DEVICE assets 'Lab Bench ...') free in [start, end).
+        Inside a session, pass session_id: the session's own benches count as free,
+        but benches already taken by other students of the session do not."""
+        return self._all(
+            """SELECT asset_id, name, serial_no FROM assets
+               WHERE category = 'DEVICE' AND name LIKE 'Lab Bench%%' AND status = 'ACTIVE'
+                 AND fn_available_qty(asset_id, %s, %s, NULL, %s) >= 1
+               ORDER BY name""",
+            (start, end, session_id),
+        )
+
+    # ------------------------------------------------------------------
+    # Experiment templates — FR-03
+    # ------------------------------------------------------------------
+    def get_templates(self) -> list[dict]:
+        return self._all("SELECT template_id, name, category FROM experiment_templates ORDER BY name")
+
+    def get_template_materials(self, template_id: int) -> list[dict]:
+        """Expand default_materials JSONB into asset rows + default qty for the form."""
+        return self._all(
+            """SELECT a.asset_id, a.name, a.serial_no, a.category, a.unit,
+                      a.current_stock, a.status, m.qty::numeric AS qty
+               FROM experiment_templates t
+               CROSS JOIN LATERAL jsonb_to_recordset(t.default_materials)
+                    AS m(serial_no text, qty numeric)
+               JOIN assets a ON a.serial_no = m.serial_no
+               WHERE t.template_id = %s
+               ORDER BY a.category, a.name""",
+            (template_id,),
+        )
+
+    # ------------------------------------------------------------------
+    # Reservations — FR-04, FR-05, FR-06, FR-11, BR-01, BR-03, BR-06
+    # ------------------------------------------------------------------
+    def get_open_sessions(self, from_time: Optional[datetime] = None) -> list[dict]:
+        """Instructor-led lab sessions an undergraduate can join (APPROVED / CHECKED_IN)."""
+        return self._all(
+            """SELECT r.reservation_id AS session_id, r.start_time, r.end_time, r.status,
+                      r.template_id, t.name AS template, u.user_id AS instructor_id,
+                      u.full_name AS instructor
+               FROM reservations r
+               JOIN users u ON u.user_id = r.user_id
+               JOIN experiment_templates t ON t.template_id = r.template_id
+               WHERE r.purpose = 'COURSE' AND r.session_id IS NULL
+                 AND r.status IN ('APPROVED', 'CHECKED_IN')
+                 AND r.end_time > COALESCE(%s, now())
+               ORDER BY r.start_time""",
+            (from_time,),
+        )
+
+    def create_reservation(self, user_id: int, template_id: int, purpose: str,
+                           start: datetime, end: datetime,
+                           items: Iterable[tuple[int, float]],
+                           session_id: Optional[int] = None) -> dict:
+        """Create a reservation and its items in ONE transaction.
+
+        items: [(asset_id, requested_qty), ...] — include the selected lab bench.
+        The database decides the initial status (UNDERGRAD -> PENDING_APPROVAL,
+        others -> APPROVED) and rejects conflicts / overbooking with DatabaseError.
+        """
+        items = list(items)
+        if not items:
+            raise DatabaseError("A reservation needs at least one item (e.g. a lab bench).")
+        with self.transaction() as cur:
+            cur.execute(
+                """INSERT INTO reservations (user_id, template_id, session_id, purpose, start_time, end_time)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   RETURNING reservation_id, status""",
+                (user_id, template_id, session_id, purpose, start, end),
+            )
+            res = dict(cur.fetchone())
+            for asset_id, qty in items:
+                cur.execute(
+                    """INSERT INTO reservation_items (reservation_id, asset_id, requested_qty)
+                       VALUES (%s, %s, %s)""",
+                    (res["reservation_id"], asset_id, qty),
+                )
+        return res
+
+    def get_reservation(self, reservation_id: int) -> Optional[dict]:
+        return self._one(
+            """SELECT r.*, u.full_name AS owner, u.role AS owner_role, t.name AS template
+               FROM reservations r
+               JOIN users u ON u.user_id = r.user_id
+               JOIN experiment_templates t ON t.template_id = r.template_id
+               WHERE r.reservation_id = %s""",
+            (reservation_id,),
+        )
+
+    def get_reservation_items(self, reservation_id: int) -> list[dict]:
+        return self._all(
+            """SELECT i.*, a.name, a.serial_no, a.category, a.unit, a.current_stock
+               FROM reservation_items i JOIN assets a ON a.asset_id = i.asset_id
+               WHERE i.reservation_id = %s
+               ORDER BY a.category, a.name""",
+            (reservation_id,),
+        )
+
+    def get_user_reservations(self, user_id: int) -> list[dict]:
+        return self._all(
+            """SELECT r.reservation_id, r.session_id, r.purpose, r.start_time, r.end_time,
+                      r.status, t.name AS template
+               FROM reservations r JOIN experiment_templates t ON t.template_id = r.template_id
+               WHERE r.user_id = %s
+               ORDER BY r.start_time DESC""",
+            (user_id,),
+        )
+
+    def get_pending_approvals(self, instructor_id: int) -> list[dict]:
+        """FR-06: join requests waiting for this instructor."""
+        return self._all("SELECT * FROM v_pending_approvals WHERE instructor_id = %s", (instructor_id,))
+
+    def get_session_members(self, session_id: int) -> list[dict]:
+        return self._all(
+            """SELECT r.reservation_id, r.status, u.full_name, u.school_no
+               FROM reservations r JOIN users u ON u.user_id = r.user_id
+               WHERE r.session_id = %s ORDER BY u.full_name""",
+            (session_id,),
+        )
+
+    def _set_status(self, reservation_id: int, status: str,
+                    approved_by: Optional[int] = None) -> dict:
+        sql = "UPDATE reservations SET status = %s"
+        params: list = [status]
+        if approved_by is not None:
+            sql += ", approved_by = %s"
+            params.append(approved_by)
+        row = self._one(sql + " WHERE reservation_id = %s RETURNING reservation_id, status",
+                        [*params, reservation_id])
+        if row is None:
+            raise DatabaseError(f"Reservation #{reservation_id} not found")
+        return row
+
+    def approve_reservation(self, reservation_id: int, instructor_id: int) -> dict:
+        """Conflict and stock checks run again inside the database (BR-06)."""
+        return self._set_status(reservation_id, "APPROVED", approved_by=instructor_id)
+
+    def reject_reservation(self, reservation_id: int, instructor_id: int) -> dict:
+        return self._set_status(reservation_id, "REJECTED", approved_by=instructor_id)
+
+    def cancel_reservation(self, reservation_id: int) -> dict:
+        return self._set_status(reservation_id, "CANCELLED")
+
+    # ------------------------------------------------------------------
+    # Check-In — FR-07, BR-02
+    # ------------------------------------------------------------------
+    def check_in(self, reservation_id: int, serial_no: Optional[str] = None) -> dict:
+        """APPROVED -> CHECKED_IN. If serial_no is given (typed or 'scanned' QR), it must
+        belong to an asset of this reservation."""
+        with self.transaction() as cur:
+            if serial_no:
+                cur.execute(
+                    """SELECT 1 FROM reservation_items i JOIN assets a ON a.asset_id = i.asset_id
+                       WHERE i.reservation_id = %s AND a.serial_no = %s""",
+                    (reservation_id, serial_no.strip()),
+                )
+                if cur.fetchone() is None:
+                    raise DatabaseError("Serial number / QR code does not match this reservation.")
+            cur.execute(
+                """UPDATE reservations SET status = 'CHECKED_IN'
+                   WHERE reservation_id = %s RETURNING reservation_id, status""",
+                (reservation_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise DatabaseError(f"Reservation #{reservation_id} not found")
+            return dict(row)
+
+    def find_reservation_by_qr(self, user_id: int, serial_no: str) -> Optional[dict]:
+        """QR scan without knowing the reservation: return this user's APPROVED
+        reservation that contains the scanned asset (closest to the current time),
+        or None. Works for students (their bench / device) and for instructors
+        (scanning a bench of their own lab session finds the session)."""
+        return self._one(
+            """SELECT r.reservation_id, r.session_id, r.purpose, r.status,
+                      r.start_time, r.end_time, t.name AS template,
+                      a.asset_id, a.name AS asset_name, a.serial_no
+               FROM reservations r
+               JOIN reservation_items i    ON i.reservation_id = r.reservation_id
+               JOIN assets a               ON a.asset_id = i.asset_id
+               JOIN experiment_templates t ON t.template_id = r.template_id
+               WHERE r.user_id = %s AND a.serial_no = %s AND r.status = 'APPROVED'
+               ORDER BY abs(extract(epoch FROM (r.start_time - now())))
+               LIMIT 1""",
+            (user_id, serial_no.strip()),
+        )
+
+    def check_in_by_qr(self, user_id: int, serial_no: str) -> dict:
+        """One-click QR Check-In (FR-07): find the reservation with
+        find_reservation_by_qr, then run check_in on it.
+        Returns {"reservation_id", "status"}; raises DatabaseError if no
+        approved reservation of this user contains the scanned asset."""
+        res = self.find_reservation_by_qr(user_id, serial_no)
+        if res is None:
+            raise DatabaseError(
+                "No approved reservation of yours contains this QR code / serial number.")
+        return self.check_in(res["reservation_id"], serial_no)
+
+    def report_fault_at_checkin(self, reservation_id: int, user_id: int,
+                                asset_id: int, description: str) -> dict:
+        """Exception flow 4.6: faulty item -> petition + asset FAULTY + reservation CANCELLED."""
+        with self.transaction() as cur:
+            cur.execute(
+                """INSERT INTO feedback_petitions (user_id, asset_id, type, title, description)
+                   VALUES (%s, %s, 'FAULT_DAMAGE', 'Faulty item at Check-In', %s)
+                   RETURNING report_id""",
+                (user_id, asset_id, description),
+            )
+            report = dict(cur.fetchone())
+            cur.execute("UPDATE assets SET status = 'FAULTY' WHERE asset_id = %s", (asset_id,))
+            cur.execute("UPDATE reservations SET status = 'CANCELLED' WHERE reservation_id = %s",
+                        (reservation_id,))
+        return report
+
+    # ------------------------------------------------------------------
+    # Check-Out — FR-08, BR-03, BR-05, BR-07
+    # The Strategy classes (models_patterns.py) compute the stock changes;
+    # this layer only stores them atomically.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _save_item_reports(cur, reservation_id: int, reports: Iterable[dict]) -> None:
+        for rep in reports:
+            cur.execute(
+                """UPDATE reservation_items SET used_qty = %s, damaged_qty = %s
+                   WHERE reservation_id = %s AND asset_id = %s RETURNING item_id""",
+                (rep.get("used_qty", 0), rep.get("damaged_qty", 0), reservation_id, rep["asset_id"]),
+            )
+            if cur.fetchone() is None:
+                raise DatabaseError(f"Asset #{rep['asset_id']} is not part of reservation #{reservation_id}")
+
+    def report_consumption(self, reservation_id: int, reports: Iterable[dict]) -> dict:
+        """Session member reports used / damaged quantities: CHECKED_IN -> REPORTED.
+        Can be called again while REPORTED to correct the numbers (BR-07).
+        reports: [{"asset_id": 17, "used_qty": 50, "damaged_qty": 0}, ...]"""
+        with self.transaction() as cur:
+            self._save_item_reports(cur, reservation_id, reports)
+            cur.execute(
+                """UPDATE reservations SET status = 'REPORTED'
+                   WHERE reservation_id = %s RETURNING reservation_id, status""",
+                (reservation_id,),
+            )
+            return dict(cur.fetchone())
+
+    def get_session_reports(self, session_id: int) -> list[dict]:
+        """Rows for the instructor's combined Check-Out form."""
+        return self._all(
+            """SELECT r.reservation_id, r.status, u.full_name, i.asset_id, a.name, a.category,
+                      a.unit, i.requested_qty, i.used_qty, i.damaged_qty
+               FROM reservations r
+               JOIN users u ON u.user_id = r.user_id
+               JOIN reservation_items i ON i.reservation_id = r.reservation_id
+               JOIN assets a ON a.asset_id = i.asset_id
+               WHERE r.session_id = %s AND r.status IN ('CHECKED_IN', 'REPORTED')
+               ORDER BY u.full_name, a.category, a.name""",
+            (session_id,),
+        )
+
+    def finalize_checkout(self, reservation_ids: Iterable[int],
+                          stock_changes: Iterable[dict],
+                          item_reports: Optional[dict[int, list[dict]]] = None) -> list[dict]:
+        """Atomically apply a confirmed Check-Out.
+
+        reservation_ids : reservations to move to COMPLETED
+                          (direct: [res_id]; combined: [session_id, *member_ids])
+        stock_changes   : [{"asset_id": 17, "stock_delta": -50, "breakage_delta": 0}, ...]
+                          produced by the Strategy classes
+        item_reports    : optional {res_id: [{"asset_id", "used_qty", "damaged_qty"}]}
+                          for a direct Check-Out without the REPORTED step
+        Returns the updated asset rows so CheckOutService can notify the Observers.
+        If any value would push stock below 0, NOTHING is saved (BR-03, NFR-04).
+        """
+        ids = list(reservation_ids)
+        changes = list(stock_changes)
+        with self.transaction() as cur:
+            for res_id, reports in (item_reports or {}).items():
+                self._save_item_reports(cur, res_id, reports)
+
+            touched: list[int] = []
+            for ch in changes:
+                cur.execute(
+                    """UPDATE assets
+                       SET current_stock  = current_stock  + %s,
+                           breakage_count = breakage_count + %s
+                       WHERE asset_id = %s RETURNING asset_id""",
+                    (ch.get("stock_delta", 0), ch.get("breakage_delta", 0), ch["asset_id"]),
+                )
+                if cur.fetchone() is None:
+                    raise DatabaseError(f"Asset #{ch['asset_id']} not found")
+                touched.append(ch["asset_id"])
+
+            # members first (REPORTED -> COMPLETED), then the session / direct reservation
+            cur.execute(
+                """UPDATE reservations SET status = 'COMPLETED'
+                   WHERE reservation_id = ANY(%s) AND session_id IS NOT NULL""",
+                (ids,),
+            )
+            cur.execute(
+                """UPDATE reservations SET status = 'COMPLETED'
+                   WHERE reservation_id = ANY(%s) AND session_id IS NULL""",
+                (ids,),
+            )
+            if not touched:
+                return []
+            cur.execute("SELECT * FROM v_inventory_catalog WHERE asset_id = ANY(%s)", (touched,))
+            return [dict(r) for r in cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Alerts — FR-09 (data source for the Observer panel)
+    # ------------------------------------------------------------------
+    def get_stock_alerts(self) -> list[dict]:
+        return self._all("SELECT * FROM v_stock_alerts ORDER BY alert_type, name")
+
+    # ------------------------------------------------------------------
+    # Feedback / petitions — FR-10
+    # ------------------------------------------------------------------
+    def submit_feedback(self, user_id: int, type_: str, title: str, description: str,
+                        asset_id: Optional[int] = None) -> dict:
+        return self._one(
+            """INSERT INTO feedback_petitions (user_id, asset_id, type, title, description)
+               VALUES (%s, %s, %s, %s, %s) RETURNING *""",
+            (user_id, asset_id, type_, title, description),
+        )
+
+    def get_feedback(self, status: Optional[str] = None,
+                     user_id: Optional[int] = None) -> list[dict]:
+        sql = """SELECT f.*, u.full_name, a.name AS asset_name
+                 FROM feedback_petitions f
+                 JOIN users u ON u.user_id = f.user_id
+                 LEFT JOIN assets a ON a.asset_id = f.asset_id
+                 WHERE (%s IS NULL OR f.status = %s::feedback_status)
+                   AND (%s IS NULL OR f.user_id = %s)
+                 ORDER BY f.created_at DESC"""
+        return self._all(sql, (status, status, user_id, user_id))
+
+    def update_feedback_status(self, report_id: int, status: str) -> dict:
+        """OPEN -> IN_REVIEW -> RESOLVED (Lab Admin)."""
+        row = self._one(
+            "UPDATE feedback_petitions SET status = %s WHERE report_id = %s RETURNING *",
+            (status, report_id),
+        )
+        if row is None:
+            raise DatabaseError(f"Petition #{report_id} not found")
+        return row
+
+
+# ----------------------------------------------------------------------
+# Shared instance for the whole application
+# ----------------------------------------------------------------------
+_db: Optional[Database] = None
+
+
+def get_db() -> Database:
+    """Return one shared Database object (created on first use)."""
+    global _db
+    if _db is None:
+        _db = Database()
+    return _db
+
+
+if __name__ == "__main__":
+    # Quick connection test:  python database.py   (add --reset to rebuild the schema)
+    import sys
+
+    db = get_db()
+    if "--reset" in sys.argv:
+        db.init_schema()
+        print("Schema recreated from schema.sql")
+    print("Connected. Assets:", len(db.get_assets()), "| Templates:", len(db.get_templates()))
+    for alert in db.get_stock_alerts():
+        print(f"  [{alert['alert_type']}] {alert['name']}: {alert['message']}")
+    db.close()
