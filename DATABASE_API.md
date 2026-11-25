@@ -76,7 +76,7 @@ db = get_db()          # uygulama boyunca tek ortak bağlantı
 
 | Bölüm | Fonksiyonlar | Asıl kullanan |
 |---|---|---|
-| 3.1 Giriş | `authenticate`, `get_user`, `hash_password` | Üye 2 |
+| 3.1 Giriş ve kullanıcılar | `authenticate`, `get_user`, `get_users`, `add_user`, `update_user`, `change_password`, `reset_password`, `hash_password` | Üye 2 (giriş), Üye 1 (Lab Admin) |
 | 3.2 Envanter | `get_assets`, `get_asset`, `get_asset_by_serial`, `get_assets_by_ids`, `add_asset`, `update_asset`, `set_asset_status` | Üye 1, Üye 3 (QR) |
 | 3.3 Şablon & müsaitlik | `get_templates`, `get_template_materials`, `get_available_qty`, `get_free_benches` | Üye 2 |
 | 3.4 Rezervasyon & onay | `get_open_sessions`, `create_reservation`, `get_reservation`, `get_reservation_items`, `get_user_reservations`, `get_pending_approvals`, `get_session_members`, `approve_reservation`, `reject_reservation`, `cancel_reservation` | Üye 2 |
@@ -88,25 +88,88 @@ db = get_db()          # uygulama boyunca tek ortak bağlantı
 
 ---
 
-### 3.1 Giriş — FR-01
+### 3.1 Giriş ve kullanıcılar — FR-01
 
-#### `authenticate(school_no, password) -> dict | None`
-Okul / personel numarası ve şifreyi kontrol eder. Şifre SHA-256 ile özetlenip karşılaştırılır.
-- **Döner:** `{"user_id", "full_name", "school_no", "role", "department"}` — şifre **dönmez**.
-- Yanlış numara/şifre → `None`.
+> **Şifreler:** Başlangıç verisindeki 6 kullanıcının şifresi **`1234`**. Tabloda görülen 64 karakterlik `password_hash`, bu şifrenin SHA-256 özetidir; şifrenin kendisi hiçbir yerde saklanmaz (NFR-01).
+
+| Kullanıcı | Rol | Giriş bilgisi (kullanıcı adı) | Şifre |
+|---|---|---|---|
+| Ayşe Yılmaz | UNDERGRAD | `220101001` (okul no) | `1234` |
+| Can Arslan | UNDERGRAD | `220101002` (okul no) | `1234` |
+| Zeynep Demir | GRAD | `GR2401005` (okul no) | `1234` |
+| Prof. Dr. Elif Kaya | INSTRUCTOR | `elif.kaya@example.edu` (e-posta) | `1234` |
+| Dr. Ali Şahin | INSTRUCTOR | `ali.sahin@example.edu` (e-posta) | `1234` |
+| Mehmet Öztürk | LAB_ADMIN | `mehmet.ozturk@example.edu` (e-posta) | `1234` |
+
+Öğrencilerin e-postaları da kayıtlı (`ayse.yilmaz@example.edu`, `can.arslan@example.edu`, `zeynep.demir@example.edu`): öğrenciler şifre değiştirirken okul numarasıyla birlikte e-postalarını da girer. Personel şifre değiştirirken yalnızca e-postasını girer.
+
+#### `authenticate(login, password) -> dict | None`
+**Rol bazlı giriş** (FR-01):
+
+| Rol | Kullanıcı adı olarak ne girilir |
+|---|---|
+| `UNDERGRAD`, `GRAD` (öğrenciler) | **Okul numarası** |
+| `INSTRUCTOR`, `LAB_ADMIN` (personel) | **E-posta adresi** (büyük/küçük harf ve boşluk önemsiz) |
+
+- **Döner:** `{"user_id", "full_name", "school_no", "email", "role", "department"}` — şifre **dönmez**.
+- Yanlış şifre, olmayan kullanıcı **veya yanlış türde giriş** (öğrencinin e-postayla, hocanın numarayla denemesi) → `None`. Hangisinin yanlış olduğu bilerek söylenmez; ekranda tek bir genel mesaj gösterin.
 ```python
-user = db.authenticate("220101001", "1234")
+user = db.authenticate(login_entry.get(), password_entry.get())
 if user is None:
-    show_error("Numara veya şifre hatalı")
+    show_error("Giriş bilgileri hatalı.\nÖğrenciler: okul numarası · Akademisyen / Lab Sorumlusu: e-posta")
 elif user["role"] == "INSTRUCTOR":
     open_instructor_menu(user)
 ```
 
 #### `get_user(user_id) -> dict | None`
-ID'si bilinen kullanıcının bilgilerini getirir (ör. onaylayan akademisyenin adını göstermek için).
+ID'si bilinen kullanıcının bilgileri (şifre hariç).
+
+#### `get_users(role=None) -> list[dict]`  *(Lab Admin)*
+Kullanıcı listesi; `role` verilirse filtreler (`"UNDERGRAD"` …).
+
+#### `add_user(full_name, school_no, email, role, password, department="Chemistry") -> dict`  *(Lab Admin)*
+Yeni kullanıcı ekler; şifre yalnızca özet olarak kaydedilir.
+- Aynı `school_no` veya e-posta (büyük/küçük harf fark etmez) → `DatabaseError("This record already exists …")`
+- Geçersiz e-posta → `DatabaseError("E-mail address is not valid.")`
+- 4 karakterden kısa şifre → `DatabaseError("Password must be at least 4 characters.")`
+
+#### `update_user(user_id, **fields) -> dict`  *(Lab Admin)*
+`full_name`, `school_no`, `email`, `role`, `department` alanlarını günceller. **Şifre bununla değişmez.**
+```python
+db.update_user(1, email="ayse.y@example.edu")
+```
+
+#### `change_password(email, old_password, new_password, school_no=None) -> None`
+Kullanıcının kendi şifresini değiştirmesi. **E-posta herkes için zorunlu**, okul numarası yalnızca öğrenciler için:
+
+| Rol | Girilecek bilgiler |
+|---|---|
+| Öğrenci (`UNDERGRAD`, `GRAD`) | **Okul no + e-posta** + mevcut şifre + yeni şifre |
+| Personel (`INSTRUCTOR`, `LAB_ADMIN`) | **E-posta** + mevcut şifre + yeni şifre |
+
+- Bilgiler aynı kullanıcıya ait değilse veya mevcut şifre yanlışsa → `DatabaseError` (tek genel mesaj).
+- Yeni şifre eskisiyle aynıysa veya 4 karakterden kısaysa → `DatabaseError`.
+- Şifresini **unutan** kullanıcı bunu kullanamaz → Lab Admin `reset_password` ile yeni şifre verir.
+```python
+# "Şifremi değiştir" penceresi (Üye 2) — giriş yapan kullanıcının rolüne göre alanlar
+is_student = user["role"] in ("UNDERGRAD", "GRAD")
+# öğrenci: okul no + e-posta + mevcut + yeni + yeni(tekrar)   |   personel: e-posta + mevcut + yeni + yeni(tekrar)
+if new_pw != new_pw_again:
+    show_error("Yeni şifreler aynı değil")
+else:
+    try:
+        db.change_password(email_entry.get(), old_pw, new_pw,
+                           school_no=no_entry.get() if is_student else None)
+        show_info("Şifreniz değiştirildi")
+    except DatabaseError as e:
+        show_error(str(e))
+```
+
+#### `reset_password(user_id, new_password) -> None`  *(Lab Admin)*
+Eski şifreyi bilmeden yeni şifre atar (şifresini unutan kullanıcı için).
 
 #### `hash_password(password) -> str`  *(modül fonksiyonu)*
-Şifrenin SHA-256 özetini üretir. Normalde `authenticate` bunu kendisi kullanır; yeni kullanıcı eklerken lazım olur.
+Şifrenin SHA-256 özetini üretir. Normalde yukarıdaki fonksiyonlar bunu kendisi kullanır.
 
 ---
 
@@ -387,8 +450,8 @@ Ek alanlar: `full_name` (gönderen), `asset_name`.
 from database import get_db, DatabaseError
 db = get_db()
 
-kaya = db.authenticate("IN0001", "1234")        # Prof. Kaya
-ayse = db.authenticate("220101001", "1234")     # Ayşe
+kaya = db.authenticate("elif.kaya@example.edu", "1234")   # Prof. Kaya (e-posta ile)
+ayse = db.authenticate("220101001", "1234")               # Ayşe (okul no ile)
 
 session = db.get_open_sessions()[0]             # Perşembe 14:00–16:00 titrasyon oturumu
 bench   = db.get_free_benches(session["start_time"], session["end_time"],

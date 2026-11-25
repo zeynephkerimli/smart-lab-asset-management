@@ -23,7 +23,8 @@ Setup
 
     from database import get_db
     db = get_db()
-    user = db.authenticate("220101001", "1234")
+    user = db.authenticate("220101001", "1234")              # student: school number
+    user = db.authenticate("elif.kaya@example.edu", "1234")  # instructor / admin: e-mail
 """
 
 from __future__ import annotations
@@ -42,6 +43,10 @@ SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 
 # Statuses in which a reservation still blocks a device / stock (BR-01, BR-03)
 ACTIVE_STATUSES = ("APPROVED", "CHECKED_IN", "REPORTED")
+
+# User columns that may be returned to the UI (never password_hash) / edited
+USER_PUBLIC_COLUMNS = "user_id, full_name, school_no, email, role, department"
+USER_EDITABLE_COLUMNS = ("full_name", "school_no", "email", "role", "department")
 
 # Columns the Lab Admin may change through add_asset / update_asset
 ASSET_COLUMNS = (
@@ -64,7 +69,10 @@ def _clean_message(exc: Exception) -> str:
     if "chk_stock_non_negative" in msg:
         return "Stock cannot go below 0: the entered amount is larger than the current stock."
     if "duplicate key" in msg:
-        return "This record already exists (a unique value such as school_no or serial_no is taken)."
+        return ("This record already exists (a unique value such as school_no, email "
+                "or serial_no is taken).")
+    if "chk_email_format" in msg:
+        return "E-mail address is not valid."
     return msg
 
 
@@ -146,19 +154,94 @@ class Database:
     # ------------------------------------------------------------------
     # Users — FR-01
     # ------------------------------------------------------------------
-    def authenticate(self, school_no: str, password: str) -> Optional[dict]:
-        """Return the user (without password) or None if the credentials are wrong."""
+    def authenticate(self, login: str, password: str) -> Optional[dict]:
+        """Role-based login (FR-01). Return the user (without password) or None.
+
+        * UNDERGRAD / GRAD      -> login with SCHOOL NUMBER   (e.g. "220101001")
+        * INSTRUCTOR / LAB_ADMIN -> login with E-MAIL ADDRESS (e.g. "elif.kaya@example.edu")
+        Using the wrong kind of login, a wrong password or an unknown user all
+        return None (the UI shows one generic message; it does not reveal which
+        part was wrong)."""
+        login = login.strip()
         return self._one(
-            """SELECT user_id, full_name, school_no, role, department
-               FROM users WHERE school_no = %s AND password_hash = %s""",
-            (school_no.strip(), hash_password(password)),
+            f"""SELECT {USER_PUBLIC_COLUMNS} FROM users
+                WHERE password_hash = %s
+                  AND (   (role IN ('UNDERGRAD', 'GRAD')         AND school_no = %s)
+                       OR (role IN ('INSTRUCTOR', 'LAB_ADMIN')   AND lower(email) = lower(%s)))""",
+            (hash_password(password), login, login),
         )
 
     def get_user(self, user_id: int) -> Optional[dict]:
-        return self._one(
-            "SELECT user_id, full_name, school_no, role, department FROM users WHERE user_id = %s",
-            (user_id,),
+        return self._one(f"SELECT {USER_PUBLIC_COLUMNS} FROM users WHERE user_id = %s", (user_id,))
+
+    def get_users(self, role: Optional[str] = None) -> list[dict]:
+        """User list (Lab Admin screen); optional role filter."""
+        return self._all(
+            f"""SELECT {USER_PUBLIC_COLUMNS} FROM users
+                WHERE (%s IS NULL OR role = %s::role) ORDER BY role, full_name""",
+            (role, role),
         )
+
+    def add_user(self, full_name: str, school_no: str, email: str, role: str,
+                 password: str, department: str = "Chemistry") -> dict:
+        """Create a user; the password is stored only as its SHA-256 hash."""
+        if len(password) < 4:
+            raise DatabaseError("Password must be at least 4 characters.")
+        return self._one(
+            f"""INSERT INTO users (full_name, school_no, email, role, department, password_hash)
+                VALUES (%s, %s, %s, %s, %s, %s) RETURNING {USER_PUBLIC_COLUMNS}""",
+            (full_name.strip(), school_no.strip(), email.strip(), role, department,
+             hash_password(password)),
+        )
+
+    def update_user(self, user_id: int, **fields: Any) -> dict:
+        """Change full_name / school_no / email / role / department (not the password)."""
+        unknown = set(fields) - set(USER_EDITABLE_COLUMNS)
+        if unknown or not fields:
+            raise DatabaseError(f"Invalid user update fields: {', '.join(sorted(unknown)) or 'none'}")
+        sets = ", ".join(f"{c} = %s" for c in fields)
+        row = self._one(
+            f"UPDATE users SET {sets} WHERE user_id = %s RETURNING {USER_PUBLIC_COLUMNS}",
+            [*fields.values(), user_id],
+        )
+        if row is None:
+            raise DatabaseError(f"User #{user_id} not found")
+        return row
+
+    def change_password(self, email: str, old_password: str, new_password: str,
+                        school_no: Optional[str] = None) -> None:
+        """User changes their own password.
+
+        * Students (UNDERGRAD / GRAD): e-mail + school number + current password
+        * Staff (INSTRUCTOR / LAB_ADMIN): e-mail + current password (no number needed)
+        Everything given must belong to the same user, otherwise DatabaseError
+        (one generic message). Forgotten password -> reset_password (Lab Admin)."""
+        if len(new_password) < 4:
+            raise DatabaseError("Password must be at least 4 characters.")
+        if new_password == old_password:
+            raise DatabaseError("New password must be different from the current one.")
+        row = self._one(
+            """UPDATE users SET password_hash = %s
+               WHERE lower(email) = lower(%s) AND password_hash = %s
+                 AND (   (role IN ('UNDERGRAD', 'GRAD')       AND school_no = %s)
+                      OR  role IN ('INSTRUCTOR', 'LAB_ADMIN'))
+               RETURNING user_id""",
+            (hash_password(new_password), email.strip(), hash_password(old_password),
+             (school_no or "").strip()),
+        )
+        if row is None:
+            raise DatabaseError("The information you entered is wrong "
+                                "(students: school number + e-mail, staff: e-mail) "
+                                "or the current password is wrong.")
+
+    def reset_password(self, user_id: int, new_password: str) -> None:
+        """Lab Admin sets a new password without knowing the old one."""
+        if len(new_password) < 4:
+            raise DatabaseError("Password must be at least 4 characters.")
+        row = self._one("UPDATE users SET password_hash = %s WHERE user_id = %s RETURNING user_id",
+                        (hash_password(new_password), user_id))
+        if row is None:
+            raise DatabaseError(f"User #{user_id} not found")
 
     # ------------------------------------------------------------------
     # Assets / inventory catalogue — FR-02, Lab Admin inventory management
