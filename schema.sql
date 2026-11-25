@@ -6,6 +6,10 @@
 --    * reservations.session_id  (undergraduates join instructor-led lab sessions)
 --    * new statuses CHECKED_IN / REPORTED / COMPLETED / CANCELLED
 --    * lab benches are DEVICE assets, assets.breakage_threshold (BR-05)
+--  v2.3 (2026-11-25): users.phone/class_year/semester, reservations.room/target_group/
+--                     target_class_year, reservation_items.reported_at, NEW tables
+--                     notifications (in-app inbox) + asset_events (asset history log),
+--                     view v_session_history, notification + asset-event triggers
 --  v2.2 (2026-11-24): users.email added (UNIQUE, login with school_no OR email)
 --  v2.1 (2026-11-23): seed data only — 18 experiment templates + 23 extra assets
 --                     (no table / column / rule changes; ER diagram unchanged)
@@ -24,12 +28,13 @@ BEGIN;
 -- ---------------------------------------------------------------------
 -- 0) CLEAN-UP
 -- ---------------------------------------------------------------------
-DROP VIEW  IF EXISTS v_stock_alerts, v_inventory_catalog, v_pending_approvals CASCADE;
-DROP TABLE IF EXISTS feedback_petitions, reservation_items, reservations,
+DROP VIEW  IF EXISTS v_stock_alerts, v_inventory_catalog, v_pending_approvals, v_session_history CASCADE;
+DROP TABLE IF EXISTS asset_events, notifications, feedback_petitions, reservation_items, reservations,
                      experiment_templates, assets, users CASCADE;
-DROP FUNCTION IF EXISTS fn_available_qty, fn_check_item_availability CASCADE;
+DROP FUNCTION IF EXISTS fn_available_qty, fn_check_item_availability, fn_log_checkout_events CASCADE;
 DROP TYPE  IF EXISTS role, asset_category, unit, asset_status, purpose,
-                     reservation_status, feedback_type, feedback_status CASCADE;
+                     reservation_status, feedback_type, feedback_status,
+                     notification_type, asset_event_type CASCADE;
 
 -- ---------------------------------------------------------------------
 -- 1) ENUMS (glossary values)
@@ -44,6 +49,10 @@ CREATE TYPE reservation_status AS ENUM ('PENDING_APPROVAL', 'APPROVED', 'CHECKED
 CREATE TYPE feedback_type      AS ENUM ('FAULT_DAMAGE', 'MATERIAL_REQUEST',
                                         'SUGGESTION_COMPLAINT', 'PETITION');
 CREATE TYPE feedback_status    AS ENUM ('OPEN', 'IN_REVIEW', 'RESOLVED');
+CREATE TYPE notification_type  AS ENUM ('REQUEST_RECEIVED', 'JOIN_REQUEST', 'REGISTRATION_CONFIRMED',
+                                        'REQUEST_REJECTED', 'SESSION_REMINDER');
+CREATE TYPE asset_event_type   AS ENUM ('USED', 'CONSUMED', 'BROKEN', 'FAULT_REPORTED',
+                                        'STATUS_CHANGED', 'RESTOCKED');
 
 -- ---------------------------------------------------------------------
 -- 2) USERS  (single User class with a role attribute, FR-01)
@@ -56,7 +65,17 @@ CREATE TABLE users (
     role           role         NOT NULL,
     department     VARCHAR(100) NOT NULL DEFAULT 'Chemistry',
     password_hash  CHAR(64)     NOT NULL,                  -- SHA-256 hex, never plain text
-    CONSTRAINT chk_email_format CHECK (email ~* '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')
+    phone          VARCHAR(20),                            -- v2.3: contact (optional)
+    class_year     SMALLINT,                               -- v2.3: undergrad class 1-4
+    semester       SMALLINT,                               -- v2.3: current semester 1-8
+    CONSTRAINT chk_email_format CHECK (email ~* '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'),
+    CONSTRAINT chk_class_year   CHECK (class_year IS NULL OR class_year BETWEEN 1 AND 4),
+    CONSTRAINT chk_semester     CHECK (semester IS NULL OR semester BETWEEN 1 AND 8),
+    -- class 2 -> semester 3 or 4, class 3 -> semester 5 or 6 ...
+    CONSTRAINT chk_semester_matches_year CHECK (class_year IS NULL OR semester IS NULL
+                                                OR semester IN (2 * class_year - 1, 2 * class_year)),
+    -- class / semester only for undergraduates
+    CONSTRAINT chk_class_only_undergrad CHECK (role = 'UNDERGRAD' OR (class_year IS NULL AND semester IS NULL))
 );
 CREATE UNIQUE INDEX uq_users_email_lower ON users (lower(email));   -- Ayse@X = ayse@x
 COMMENT ON COLUMN users.password_hash IS 'Python: hashlib.sha256(pw.encode()).hexdigest()';
@@ -118,8 +137,12 @@ CREATE TABLE reservations (
     end_time        TIMESTAMPTZ        NOT NULL,
     status          reservation_status NOT NULL DEFAULT 'PENDING_APPROVAL',
     created_at      TIMESTAMPTZ        NOT NULL DEFAULT now(),
+    room            VARCHAR(40),        -- v2.3: e.g. 'Chemistry Lab A (Z-12)'
+    target_group    VARCHAR(80),        -- v2.3: e.g. 'Chemistry 2nd year, Fall'
+    target_class_year SMALLINT,         -- v2.3: only students of this class may join (NULL = all)
 
     CONSTRAINT chk_time_order   CHECK (end_time > start_time),
+    CONSTRAINT chk_target_class CHECK (target_class_year IS NULL OR target_class_year BETWEEN 1 AND 4),
     CONSTRAINT chk_not_own_sess CHECK (session_id IS NULL OR session_id <> reservation_id)
 );
 CREATE INDEX idx_res_user    ON reservations (user_id);
@@ -137,6 +160,7 @@ CREATE TABLE reservation_items (
     requested_qty   NUMERIC(10,2) NOT NULL CHECK (requested_qty > 0),
     used_qty        NUMERIC(10,2)          CHECK (used_qty >= 0),     -- NULL until reported
     damaged_qty     INTEGER       NOT NULL DEFAULT 0 CHECK (damaged_qty >= 0),
+    reported_at     TIMESTAMPTZ,                                       -- v2.3: when used/damaged was reported
 
     CONSTRAINT uq_item_per_asset UNIQUE (reservation_id, asset_id)
 );
@@ -157,6 +181,43 @@ CREATE TABLE feedback_petitions (
     CONSTRAINT chk_fault_needs_asset CHECK (type <> 'FAULT_DAMAGE' OR asset_id IS NOT NULL)
 );
 CREATE INDEX idx_feedback_status ON feedback_petitions (status);
+
+-- ---------------------------------------------------------------------
+-- 8) NOTIFICATIONS  (v2.3 — in-app inbox; "e-mail" is simulated, real SMTP is out of scope)
+--    Rows are created automatically by trg_reservation_notifications.
+--    A row becomes visible in the inbox when deliver_at <= now()
+--    (this is how the "1 hour before" reminder works without any scheduler).
+-- ---------------------------------------------------------------------
+CREATE TABLE notifications (
+    notification_id  SERIAL            PRIMARY KEY,
+    user_id          INTEGER           NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    reservation_id   INTEGER           REFERENCES reservations(reservation_id) ON DELETE CASCADE,
+    type             notification_type NOT NULL,
+    recipient_email  VARCHAR(120)      NOT NULL,       -- "To:" address shown in the inbox
+    title            VARCHAR(150)      NOT NULL,
+    body             TEXT              NOT NULL,
+    created_at       TIMESTAMPTZ       NOT NULL DEFAULT now(),
+    deliver_at       TIMESTAMPTZ       NOT NULL DEFAULT now(),
+    read_at          TIMESTAMPTZ
+);
+CREATE INDEX idx_notif_inbox ON notifications (user_id, deliver_at DESC);
+
+-- ---------------------------------------------------------------------
+-- 9) ASSET_EVENTS  (v2.3 — history log: which asset, when, in which experiment,
+--    used / consumed / broken / faulty / restocked). Append-only.
+-- ---------------------------------------------------------------------
+CREATE TABLE asset_events (
+    event_id        SERIAL           PRIMARY KEY,
+    asset_id        INTEGER          NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+    event_type      asset_event_type NOT NULL,
+    quantity        NUMERIC(10,2),                    -- ml or pieces (NULL for status changes)
+    reservation_id  INTEGER          REFERENCES reservations(reservation_id) ON DELETE SET NULL,
+    user_id         INTEGER          REFERENCES users(user_id) ON DELETE SET NULL,
+    note            TEXT,
+    created_at      TIMESTAMPTZ      NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_events_asset ON asset_events (asset_id, created_at DESC);
+CREATE INDEX idx_events_res   ON asset_events (reservation_id);
 
 -- =====================================================================
 -- BUSINESS-RULE FUNCTIONS & TRIGGERS
@@ -238,6 +299,7 @@ CREATE OR REPLACE FUNCTION trg_fn_reservation_rules() RETURNS trigger AS $$
 DECLARE
     v_role      role;
     v_appr_role role;
+    v_class     SMALLINT;
     s           reservations%ROWTYPE;   -- the lab session (if any)
     it          RECORD;
 BEGIN
@@ -266,6 +328,14 @@ BEGIN
         END IF;
         IF NEW.start_time < s.start_time OR NEW.end_time > s.end_time THEN
             RAISE EXCEPTION 'Reservation must lie within the session time range';
+        END IF;
+        -- v2.3: a session for "2nd year" accepts only 2nd-year undergraduates
+        IF TG_OP = 'INSERT' AND v_role = 'UNDERGRAD' AND s.target_class_year IS NOT NULL THEN
+            SELECT u.class_year INTO v_class FROM users u WHERE u.user_id = NEW.user_id;
+            IF v_class IS NOT NULL AND v_class <> s.target_class_year THEN
+                RAISE EXCEPTION 'This lab session is for class year % students (you are class year %)',
+                                s.target_class_year, v_class;
+            END IF;
         END IF;
     END IF;
 
@@ -342,6 +412,128 @@ CREATE TRIGGER trg_reservation_rules
 BEFORE INSERT OR UPDATE ON reservations
 FOR EACH ROW EXECUTE FUNCTION trg_fn_reservation_rules();
 
+-- v2.3: inbox notifications for lab-session members
+--   join request  -> REQUEST_RECEIVED (student) + JOIN_REQUEST (instructor)
+--   approved      -> REGISTRATION_CONFIRMED + SESSION_REMINDER (visible 1 hour before start)
+--   rejected      -> REQUEST_REJECTED
+--   cancelled     -> the not-yet-visible reminder is removed
+CREATE OR REPLACE FUNCTION trg_fn_reservation_notifications() RETURNS trigger AS $$
+DECLARE
+    u      users%ROWTYPE;          -- student
+    ins    users%ROWTYPE;          -- session instructor
+    s      reservations%ROWTYPE;   -- lab session
+    v_exp  TEXT;
+    v_when TEXT;
+    v_room TEXT;
+    v_info TEXT;
+BEGIN
+    IF NEW.session_id IS NULL THEN
+        RETURN NULL;               -- only members of instructor-led lab sessions
+    END IF;
+    SELECT * INTO u   FROM users WHERE user_id = NEW.user_id;
+    SELECT * INTO s   FROM reservations WHERE reservation_id = NEW.session_id;
+    SELECT * INTO ins FROM users WHERE user_id = s.user_id;
+    SELECT name INTO v_exp FROM experiment_templates WHERE template_id = s.template_id;
+    v_when := to_char(NEW.start_time AT TIME ZONE 'Europe/Istanbul', 'DD.MM.YYYY HH24:MI') || '-'
+           || to_char(NEW.end_time   AT TIME ZONE 'Europe/Istanbul', 'HH24:MI');
+    v_room := COALESCE(s.room, 'room to be announced');
+    v_info := format(E'Experiment: %s\nDate / time: %s\nRoom: %s\nInstructor: %s',
+                     v_exp, v_when, v_room, ins.full_name);
+
+    IF TG_OP = 'INSERT' AND NEW.status = 'PENDING_APPROVAL' THEN
+        INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body)
+        VALUES (u.user_id, NEW.reservation_id, 'REQUEST_RECEIVED', u.email,
+                'Your lab session request has been received',
+                format(E'Dear %s,\n\nYour request to join the lab session below has been received ' ||
+                       E'and is waiting for the instructor''s approval.\n\n%s\n\nSmart Lab',
+                       u.full_name, v_info));
+        INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body)
+        VALUES (ins.user_id, NEW.reservation_id, 'JOIN_REQUEST', ins.email,
+                format('New join request: %s', u.full_name),
+                format(E'Dear %s,\n\n%s (%s) asked to join your lab session.\n\n%s\n\n' ||
+                       E'Please approve or reject it in the approval panel.\n\nSmart Lab',
+                       ins.full_name, u.full_name, u.school_no, v_info));
+
+    ELSIF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status THEN
+        IF NEW.status = 'APPROVED' THEN
+            INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body)
+            VALUES (u.user_id, NEW.reservation_id, 'REGISTRATION_CONFIRMED', u.email,
+                    'Your registration was successful',
+                    format(E'Dear %s,\n\nYour registration for the lab session below was approved.\n\n%s' ||
+                           E'\n\nPlease check in with the QR code of your bench when the session starts.\n\nSmart Lab',
+                           u.full_name, v_info));
+            INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body, deliver_at)
+            VALUES (u.user_id, NEW.reservation_id, 'SESSION_REMINDER', u.email,
+                    'Reminder: your lab session starts in 1 hour',
+                    format(E'Dear %s,\n\nThis is a reminder that your lab session starts in 1 hour.\n\n%s\n\nSmart Lab',
+                           u.full_name, v_info),
+                    GREATEST(now(), NEW.start_time - INTERVAL '1 hour'));
+        ELSIF NEW.status = 'REJECTED' THEN
+            INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body)
+            VALUES (u.user_id, NEW.reservation_id, 'REQUEST_REJECTED', u.email,
+                    'Your lab session request was not approved',
+                    format(E'Dear %s,\n\nUnfortunately your request for the lab session below was not approved.' ||
+                           E'\n\n%s\n\nSmart Lab', u.full_name, v_info));
+        ELSIF NEW.status = 'CANCELLED' THEN
+            DELETE FROM notifications
+            WHERE reservation_id = NEW.reservation_id AND type = 'SESSION_REMINDER' AND deliver_at > now();
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_reservation_notifications
+AFTER INSERT OR UPDATE OF status ON reservations
+FOR EACH ROW EXECUTE FUNCTION trg_fn_reservation_notifications();
+
+-- v2.3: asset history — Lab Admin status changes and restocks are logged automatically.
+--       (Stock DEcreases come from Check-Out and are logged by fn_log_checkout_events.)
+CREATE OR REPLACE FUNCTION trg_fn_asset_events() RETURNS trigger AS $$
+BEGIN
+    IF NEW.status IS DISTINCT FROM OLD.status THEN
+        INSERT INTO asset_events (asset_id, event_type, note)
+        VALUES (NEW.asset_id, 'STATUS_CHANGED', format('%s -> %s', OLD.status, NEW.status));
+    END IF;
+    IF NEW.current_stock > OLD.current_stock THEN
+        INSERT INTO asset_events (asset_id, event_type, quantity, note)
+        VALUES (NEW.asset_id, 'RESTOCKED', NEW.current_stock - OLD.current_stock,
+                format('Stock %s -> %s %s', OLD.current_stock, NEW.current_stock, NEW.unit));
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_asset_events
+AFTER UPDATE OF status, current_stock ON assets
+FOR EACH ROW EXECUTE FUNCTION trg_fn_asset_events();
+
+-- v2.3: write USED / CONSUMED / BROKEN history rows for the reported items of the
+--       given reservations (called by database.finalize_checkout, also used by the seed).
+CREATE OR REPLACE FUNCTION fn_log_checkout_events(p_reservation_ids INT[]) RETURNS INTEGER AS $$
+DECLARE n INTEGER;
+BEGIN
+    INSERT INTO asset_events (asset_id, event_type, quantity, reservation_id, user_id, note, created_at)
+    SELECT i.asset_id,
+           CASE WHEN a.category = 'CHEMICAL' THEN 'CONSUMED' ELSE 'USED' END::asset_event_type,
+           i.used_qty, r.reservation_id, r.user_id, t.name, COALESCE(i.reported_at, now())
+    FROM reservation_items i
+    JOIN reservations r         ON r.reservation_id = i.reservation_id
+    JOIN assets a               ON a.asset_id = i.asset_id
+    JOIN experiment_templates t ON t.template_id = r.template_id
+    WHERE i.reservation_id = ANY(p_reservation_ids) AND i.used_qty > 0
+    UNION ALL
+    SELECT i.asset_id, 'BROKEN', i.damaged_qty, r.reservation_id, r.user_id, t.name,
+           COALESCE(i.reported_at, now())
+    FROM reservation_items i
+    JOIN reservations r         ON r.reservation_id = i.reservation_id
+    JOIN experiment_templates t ON t.template_id = r.template_id
+    WHERE i.reservation_id = ANY(p_reservation_ids) AND i.damaged_qty > 0;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN n;
+END;
+$$ LANGUAGE plpgsql;
+
 -- =====================================================================
 -- VIEWS
 -- =====================================================================
@@ -370,6 +562,25 @@ SELECT a.*,
 FROM assets a;
 
 -- FR-06: instructor approval list (filter by instructor_id in the UI)
+-- v2.3: lab session history — when, where, which instructor, which experiment, for which class
+CREATE VIEW v_session_history AS
+SELECT s.reservation_id                                               AS session_id,
+       (s.start_time AT TIME ZONE 'Europe/Istanbul')::date            AS session_date,
+       to_char(s.start_time AT TIME ZONE 'Europe/Istanbul', 'HH24:MI') AS start_hhmm,
+       to_char(s.end_time   AT TIME ZONE 'Europe/Istanbul', 'HH24:MI') AS end_hhmm,
+       s.start_time, s.end_time, s.status, s.room, s.target_group, s.target_class_year,
+       s.user_id   AS instructor_id, i.full_name AS instructor,
+       s.template_id, t.name AS experiment, t.category AS experiment_category,
+       (SELECT count(*) FROM reservations m
+         WHERE m.session_id = s.reservation_id
+           AND m.status NOT IN ('REJECTED', 'CANCELLED'))              AS registered_students,
+       (SELECT count(*) FROM reservations m
+         WHERE m.session_id = s.reservation_id AND m.status = 'COMPLETED') AS completed_students
+FROM reservations s
+JOIN users i                ON i.user_id = s.user_id
+JOIN experiment_templates t ON t.template_id = s.template_id
+WHERE s.purpose = 'COURSE' AND s.session_id IS NULL;
+
 CREATE VIEW v_pending_approvals AS
 SELECT r.reservation_id, s.user_id AS instructor_id, s.reservation_id AS session_id,
        u.full_name AS student, u.school_no, t.name AS template,
@@ -387,13 +598,14 @@ ORDER BY r.start_time;
 -- SEED DATA  (persona & scenario from Report Section 4.5)
 -- Every seed user's password is: 1234  (stored as its SHA-256 hash, never as plain text)
 -- =====================================================================
-INSERT INTO users (full_name, school_no, email, role, department, password_hash) VALUES
- ('Ayşe Yılmaz',        '220101001', 'ayse.yilmaz@example.edu',  'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
- ('Can Arslan',         '220101002', 'can.arslan@example.edu',   'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
- ('Zeynep Demir',       'GR2401005', 'zeynep.demir@example.edu', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Prof. Dr. Elif Kaya','IN0001',    'elif.kaya@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Dr. Ali Şahin',      'IN0002',    'ali.sahin@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Mehmet Öztürk',      'LA0001',    'mehmet.ozturk@example.edu','LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'));
+INSERT INTO users (full_name, school_no, email, role, department, password_hash, phone, class_year, semester) VALUES
+ ('Ayşe Yılmaz',        '220101001', 'ayse.yilmaz@example.edu',  'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), '0555 000 0001', 3, 5),
+ ('Can Arslan',         '220101002', 'can.arslan@example.edu',   'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), NULL,            3, 5),
+ ('Zeynep Demir',       'GR2401005', 'zeynep.demir@example.edu', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
+ ('Prof. Dr. Elif Kaya','IN0001',    'elif.kaya@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
+ ('Dr. Ali Şahin',      'IN0002',    'ali.sahin@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
+ ('Mehmet Öztürk',      'LA0001',    'mehmet.ozturk@example.edu','LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
+ ('Deniz Kara',         '230101007', 'deniz.kara@example.edu',   'UNDERGRAD',  'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            2, 3);
 
 INSERT INTO assets (name, brand, serial_no, category, unit, current_stock, critical_threshold,
                     breakage_count, breakage_threshold, status) VALUES
@@ -520,8 +732,9 @@ INSERT INTO experiment_templates (name, category, default_materials) VALUES
     {"serial_no":"DEV-HPL-001","qty":1}]');
 
 -- #1  Prof. Kaya's lab session, Thursday 14:00–16:00, Lab Benches 1–6 (-> APPROVED)
-INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time)
-VALUES (4, 1, 'COURSE', '2026-11-26 14:00+03', '2026-11-26 16:00+03');
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time, room, target_group, target_class_year)
+VALUES (4, 1, 'COURSE', '2026-11-26 14:00+03', '2026-11-26 16:00+03',
+        'Chemistry Lab A (Z-12)', 'Chemical Engineering 3rd year, Fall', 3);
 INSERT INTO reservation_items (reservation_id, asset_id, requested_qty)
 SELECT 1, asset_id, 1 FROM assets WHERE serial_no LIKE 'BNC-%';
 
@@ -549,10 +762,25 @@ VALUES (3, 2, 'RESEARCH', '2026-11-20 13:00+03', '2026-11-20 15:00+03');
 INSERT INTO reservation_items (reservation_id, asset_id, requested_qty) VALUES
  (5, 15, 1), (5, 16, 1), (5, 20, 40), (5, 21, 10), (5, 7, 1);
 UPDATE reservations SET status = 'CHECKED_IN' WHERE reservation_id = 5;
-UPDATE reservation_items SET used_qty = requested_qty WHERE reservation_id = 5;
+UPDATE reservation_items SET used_qty = requested_qty, reported_at = '2026-11-20 15:00+03' WHERE reservation_id = 5;
 UPDATE reservation_items SET used_qty = 38 WHERE reservation_id = 5 AND asset_id = 20;
 UPDATE reservation_items SET damaged_qty = 1 WHERE reservation_id = 5 AND asset_id = 16;
 UPDATE reservations SET status = 'COMPLETED' WHERE reservation_id = 5;
+SELECT fn_log_checkout_events(ARRAY[5]);          -- v2.3: history rows for the finished run
+
+-- v2.3: two more lab sessions this week, so the student's weekly cards are not empty
+-- #6  Dr. Şahin, Friday 10:00–12:00, Recrystallization, 2nd-year Chemistry, Lab Benches 1–4
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time, room, target_group, target_class_year)
+VALUES (5, 11, 'COURSE', '2026-11-27 10:00+03', '2026-11-27 12:00+03',
+        'Chemistry Lab B (Z-14)', 'Chemistry 2nd year, Fall', 2);
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty)
+SELECT 6, asset_id, 1 FROM assets WHERE serial_no IN ('BNC-01', 'BNC-02', 'BNC-03', 'BNC-04');
+-- #7  Prof. Kaya, Friday 14:00–16:00, Redox Titration, 3rd-year Chemical Eng., Benches 1–6 + Hot Plate
+INSERT INTO reservations (user_id, template_id, purpose, start_time, end_time, room, target_group, target_class_year)
+VALUES (4, 7, 'COURSE', '2026-11-27 14:00+03', '2026-11-27 16:00+03',
+        'Chemistry Lab A (Z-12)', 'Chemical Engineering 3rd year, Fall', 3);
+INSERT INTO reservation_items (reservation_id, asset_id, requested_qty)
+SELECT 7, asset_id, 1 FROM assets WHERE serial_no LIKE 'BNC-%' OR serial_no = 'DEV-HPL-001';
 
 INSERT INTO feedback_petitions (user_id, asset_id, type, title, description, status) VALUES
  (3, 11,   'FAULT_DAMAGE',         'Rotary evaporator vacuum leak', 'Vacuum does not go below 200 mbar; the seal should be checked.', 'IN_REVIEW'),
