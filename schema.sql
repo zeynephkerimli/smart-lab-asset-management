@@ -6,6 +6,7 @@
 --    * reservations.session_id  (undergraduates join instructor-led lab sessions)
 --    * new statuses CHECKED_IN / REPORTED / COMPLETED / CANCELLED
 --    * lab benches are DEVICE assets, assets.breakage_threshold (BR-05)
+--  v2.2 (2026-11-24): users.email added (UNIQUE, login with school_no OR email)
 --  v2.1 (2026-11-23): seed data only — 18 experiment templates + 23 extra assets
 --                     (no table / column / rule changes; ER diagram unchanged)
 --  Target: PostgreSQL 14+ (Supabase / Neon.tech)        Owner: Member 1 (database.py)
@@ -51,10 +52,13 @@ CREATE TABLE users (
     user_id        SERIAL       PRIMARY KEY,
     full_name      VARCHAR(100) NOT NULL,
     school_no      VARCHAR(20)  NOT NULL UNIQUE,          -- login name (student / staff no.)
+    email          VARCHAR(120) NOT NULL UNIQUE,          -- v2.2: alternative login + contact
     role           role         NOT NULL,
     department     VARCHAR(100) NOT NULL DEFAULT 'Chemistry',
-    password_hash  CHAR(64)     NOT NULL                   -- SHA-256 hex, never plain text
+    password_hash  CHAR(64)     NOT NULL,                  -- SHA-256 hex, never plain text
+    CONSTRAINT chk_email_format CHECK (email ~* '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')
 );
+CREATE UNIQUE INDEX uq_users_email_lower ON users (lower(email));   -- Ayse@X = ayse@x
 COMMENT ON COLUMN users.password_hash IS 'Python: hashlib.sha256(pw.encode()).hexdigest()';
 
 -- ---------------------------------------------------------------------
@@ -380,15 +384,16 @@ WHERE r.status = 'PENDING_APPROVAL'
 ORDER BY r.start_time;
 
 -- =====================================================================
--- SEED DATA  (persona & scenario from Report Section 4.5) — every password: 1234
+-- SEED DATA  (persona & scenario from Report Section 4.5)
+-- Every seed user's password is: 1234  (stored as its SHA-256 hash, never as plain text)
 -- =====================================================================
-INSERT INTO users (full_name, school_no, role, department, password_hash) VALUES
- ('Ayşe Yılmaz',        '220101001', 'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
- ('Can Arslan',         '220101002', 'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
- ('Zeynep Demir',       'GR2401005', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Prof. Dr. Elif Kaya','IN0001',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Dr. Ali Şahin',      'IN0002',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
- ('Mehmet Öztürk',      'LA0001',    'LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'));
+INSERT INTO users (full_name, school_no, email, role, department, password_hash) VALUES
+ ('Ayşe Yılmaz',        '220101001', 'ayse.yilmaz@example.edu',  'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
+ ('Can Arslan',         '220101002', 'can.arslan@example.edu',   'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex')),
+ ('Zeynep Demir',       'GR2401005', 'zeynep.demir@example.edu', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Prof. Dr. Elif Kaya','IN0001',    'elif.kaya@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Dr. Ali Şahin',      'IN0002',    'ali.sahin@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex')),
+ ('Mehmet Öztürk',      'LA0001',    'mehmet.ozturk@example.edu','LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'));
 
 INSERT INTO assets (name, brand, serial_no, category, unit, current_stock, critical_threshold,
                     breakage_count, breakage_threshold, status) VALUES
