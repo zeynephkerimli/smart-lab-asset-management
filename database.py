@@ -32,7 +32,8 @@ from __future__ import annotations
 import hashlib
 import os
 from contextlib import contextmanager
-from datetime import datetime
+import unicodedata
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -45,8 +46,10 @@ SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 ACTIVE_STATUSES = ("APPROVED", "CHECKED_IN", "REPORTED")
 
 # User columns that may be returned to the UI (never password_hash) / edited
-USER_PUBLIC_COLUMNS = "user_id, full_name, school_no, email, role, department"
-USER_EDITABLE_COLUMNS = ("full_name", "school_no", "email", "role", "department")
+USER_PUBLIC_COLUMNS = ("user_id, full_name, school_no, email, role, department, "
+                       "phone, class_year, semester")
+USER_EDITABLE_COLUMNS = ("full_name", "school_no", "email", "role", "department",
+                         "phone", "class_year", "semester")
 
 # Columns the Lab Admin may change through add_asset / update_asset
 ASSET_COLUMNS = (
@@ -73,7 +76,24 @@ def _clean_message(exc: Exception) -> str:
                 "or serial_no is taken).")
     if "chk_email_format" in msg:
         return "E-mail address is not valid."
+    if "chk_semester_matches_year" in msg:
+        return "Semester does not match the class year (class 2 -> semester 3 or 4, ...)."
+    if "chk_class_only_undergrad" in msg:
+        return "Class year / semester can only be set for undergraduate students."
+    if "chk_class_year" in msg or "chk_target_class" in msg:
+        return "Class year must be between 1 and 4."
+    if "chk_semester" in msg:
+        return "Semester must be between 1 and 8."
     return msg
+
+
+def _normalize_text(value: str) -> str:
+    """For identity checks: ignore case, extra spaces and Turkish / accented letters
+    ("AYŞE  YILMAZ" == "ayse yilmaz", "İ" / "ı" == "i")."""
+    value = value.replace("ı", "i").replace("İ", "i")
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return " ".join(value.casefold().split())
 
 
 def hash_password(password: str) -> str:
@@ -183,15 +203,19 @@ class Database:
         )
 
     def add_user(self, full_name: str, school_no: str, email: str, role: str,
-                 password: str, department: str = "Chemistry") -> dict:
-        """Create a user; the password is stored only as its SHA-256 hash."""
+                 password: str, department: str = "Chemistry",
+                 phone: Optional[str] = None, class_year: Optional[int] = None,
+                 semester: Optional[int] = None) -> dict:
+        """Create a user; the password is stored only as its SHA-256 hash.
+        class_year (1-4) / semester (1-8) only for UNDERGRAD."""
         if len(password) < 4:
             raise DatabaseError("Password must be at least 4 characters.")
         return self._one(
-            f"""INSERT INTO users (full_name, school_no, email, role, department, password_hash)
-                VALUES (%s, %s, %s, %s, %s, %s) RETURNING {USER_PUBLIC_COLUMNS}""",
+            f"""INSERT INTO users (full_name, school_no, email, role, department, password_hash,
+                                   phone, class_year, semester)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {USER_PUBLIC_COLUMNS}""",
             (full_name.strip(), school_no.strip(), email.strip(), role, department,
-             hash_password(password)),
+             hash_password(password), phone, class_year, semester),
         )
 
     def update_user(self, user_id: int, **fields: Any) -> dict:
@@ -207,6 +231,10 @@ class Database:
         if row is None:
             raise DatabaseError(f"User #{user_id} not found")
         return row
+
+    def set_user_email(self, user_id: int, email: str) -> dict:
+        """Change a user's e-mail (shortcut for update_user(user_id, email=...))."""
+        return self.update_user(user_id, email=email.strip())
 
     def change_password(self, email: str, old_password: str, new_password: str,
                         school_no: Optional[str] = None) -> None:
@@ -355,10 +383,15 @@ class Database:
     def create_reservation(self, user_id: int, template_id: int, purpose: str,
                            start: datetime, end: datetime,
                            items: Iterable[tuple[int, float]],
-                           session_id: Optional[int] = None) -> dict:
+                           session_id: Optional[int] = None,
+                           room: Optional[str] = None,
+                           target_group: Optional[str] = None,
+                           target_class_year: Optional[int] = None) -> dict:
         """Create a reservation and its items in ONE transaction.
 
         items: [(asset_id, requested_qty), ...] — include the selected lab bench.
+        room / target_group / target_class_year: for lab sessions (instructor), e.g.
+        room="Chemistry Lab A (Z-12)", target_group="Chemistry 2nd year, Fall", target_class_year=2.
         The database decides the initial status (UNDERGRAD -> PENDING_APPROVAL,
         others -> APPROVED) and rejects conflicts / overbooking with DatabaseError.
         """
@@ -367,10 +400,12 @@ class Database:
             raise DatabaseError("A reservation needs at least one item (e.g. a lab bench).")
         with self.transaction() as cur:
             cur.execute(
-                """INSERT INTO reservations (user_id, template_id, session_id, purpose, start_time, end_time)
-                   VALUES (%s, %s, %s, %s, %s, %s)
+                """INSERT INTO reservations (user_id, template_id, session_id, purpose,
+                                            start_time, end_time, room, target_group, target_class_year)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                    RETURNING reservation_id, status""",
-                (user_id, template_id, session_id, purpose, start, end),
+                (user_id, template_id, session_id, purpose, start, end,
+                 room, target_group, target_class_year),
             )
             res = dict(cur.fetchone())
             for asset_id, qty in items:
@@ -416,7 +451,7 @@ class Database:
 
     def get_session_members(self, session_id: int) -> list[dict]:
         return self._all(
-            """SELECT r.reservation_id, r.status, u.full_name, u.school_no
+            """SELECT r.reservation_id, r.status, u.user_id, u.full_name, u.school_no, u.email
                FROM reservations r JOIN users u ON u.user_id = r.user_id
                WHERE r.session_id = %s ORDER BY u.full_name""",
             (session_id,),
@@ -511,6 +546,11 @@ class Database:
                 (user_id, asset_id, description),
             )
             report = dict(cur.fetchone())
+            cur.execute(
+                """INSERT INTO asset_events (asset_id, event_type, reservation_id, user_id, note)
+                   VALUES (%s, 'FAULT_REPORTED', %s, %s, %s)""",
+                (asset_id, reservation_id, user_id, description),
+            )
             cur.execute("UPDATE assets SET status = 'FAULTY' WHERE asset_id = %s", (asset_id,))
             cur.execute("UPDATE reservations SET status = 'CANCELLED' WHERE reservation_id = %s",
                         (reservation_id,))
@@ -525,7 +565,7 @@ class Database:
     def _save_item_reports(cur, reservation_id: int, reports: Iterable[dict]) -> None:
         for rep in reports:
             cur.execute(
-                """UPDATE reservation_items SET used_qty = %s, damaged_qty = %s
+                """UPDATE reservation_items SET used_qty = %s, damaged_qty = %s, reported_at = now()
                    WHERE reservation_id = %s AND asset_id = %s RETURNING item_id""",
                 (rep.get("used_qty", 0), rep.get("damaged_qty", 0), reservation_id, rep["asset_id"]),
             )
@@ -592,6 +632,9 @@ class Database:
                     raise DatabaseError(f"Asset #{ch['asset_id']} not found")
                 touched.append(ch["asset_id"])
 
+            # v2.3: history rows (USED / CONSUMED / BROKEN) for every reported item
+            cur.execute("SELECT fn_log_checkout_events(%s)", (ids,))
+
             # members first (REPORTED -> COMPLETED), then the session / direct reservation
             cur.execute(
                 """UPDATE reservations SET status = 'COMPLETED'
@@ -607,6 +650,194 @@ class Database:
                 return []
             cur.execute("SELECT * FROM v_inventory_catalog WHERE asset_id = ANY(%s)", (touched,))
             return [dict(r) for r in cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Weekly lab-session cards + join with identity check — v2.3
+    # ------------------------------------------------------------------
+    def get_week_sessions(self, user_id: int, week_start: Optional[date] = None) -> list[dict]:
+        """Lab sessions of one week (Monday-Sunday, Istanbul time) as card data.
+
+        week_start: any day of the wanted week (default: this week).
+        Undergraduates only see sessions for their class year (or for all classes).
+        Each card: session_id, experiment, instructor, start_time, end_time, room,
+        target_group, target_class_year, status, total_benches, free_benches,
+        my_reservation_id, my_status (None / PENDING_APPROVAL / APPROVED / ...),
+        can_join (bool)."""
+        rows = self._all(
+            """WITH me AS (SELECT user_id, role, class_year FROM users WHERE user_id = %s),
+                    wk AS (SELECT (date_trunc('week', COALESCE(%s::date,
+                                    (now() AT TIME ZONE 'Europe/Istanbul')::date)::timestamp)
+                                   AT TIME ZONE 'Europe/Istanbul') AS ws)
+               SELECT s.reservation_id AS session_id, t.template_id, t.name AS experiment,
+                      i.full_name AS instructor, s.start_time, s.end_time, s.status,
+                      s.room, s.target_group, s.target_class_year,
+                      (SELECT count(*) FROM reservation_items b JOIN assets a ON a.asset_id = b.asset_id
+                        WHERE b.reservation_id = s.reservation_id AND a.name LIKE 'Lab Bench%%') AS total_benches,
+                      (SELECT count(*) FROM reservation_items b JOIN assets a ON a.asset_id = b.asset_id
+                        WHERE b.reservation_id = s.reservation_id AND a.name LIKE 'Lab Bench%%'
+                          AND NOT EXISTS (SELECT 1 FROM reservations m
+                                          JOIN reservation_items mi ON mi.reservation_id = m.reservation_id
+                                          WHERE m.session_id = s.reservation_id AND mi.asset_id = b.asset_id
+                                            AND m.status IN ('PENDING_APPROVAL', 'APPROVED',
+                                                             'CHECKED_IN', 'REPORTED'))) AS free_benches,
+                      my.reservation_id AS my_reservation_id, my.status AS my_status,
+                      me.role AS viewer_role, s.end_time > now() AS not_finished
+               FROM reservations s
+               CROSS JOIN me CROSS JOIN wk
+               JOIN users i                ON i.user_id = s.user_id
+               JOIN experiment_templates t ON t.template_id = s.template_id
+               LEFT JOIN LATERAL (SELECT m.reservation_id, m.status FROM reservations m
+                                   WHERE m.session_id = s.reservation_id AND m.user_id = me.user_id
+                                     AND m.status NOT IN ('REJECTED', 'CANCELLED')
+                                   ORDER BY m.created_at DESC LIMIT 1) my ON TRUE
+               WHERE s.purpose = 'COURSE' AND s.session_id IS NULL
+                 AND s.status IN ('APPROVED', 'CHECKED_IN', 'COMPLETED')
+                 AND s.start_time >= wk.ws AND s.start_time < wk.ws + INTERVAL '7 days'
+                 AND (me.role <> 'UNDERGRAD' OR me.class_year IS NULL
+                      OR s.target_class_year IS NULL OR s.target_class_year = me.class_year)
+               ORDER BY s.start_time""",
+            (user_id, week_start),
+        )
+        for r in rows:
+            r["can_join"] = bool(r["viewer_role"] == "UNDERGRAD" and r["not_finished"]
+                                 and r["status"] in ("APPROVED", "CHECKED_IN")
+                                 and r["my_status"] is None and r["free_benches"] > 0)
+            del r["viewer_role"], r["not_finished"]
+        return rows
+
+    def join_session(self, user_id: int, session_id: int, full_name: str, email: str,
+                     bench_id: Optional[int] = None) -> dict:
+        """Student joins a lab session from its card (FR-06).
+
+        1. full_name + email must match the logged-in student (case, extra spaces and
+           Turkish letters are ignored), otherwise DatabaseError.
+        2. bench_id = None -> the first free bench of the session is chosen.
+        3. The template's glassware + chemicals are added (devices belong to the session).
+        4. The request is saved as PENDING_APPROVAL; the database puts
+           "request received" into the student's inbox and "new join request" into
+           the instructor's inbox.
+        Returns {"reservation_id", "status", "bench_id", "bench"}."""
+        user = self._one("SELECT user_id, full_name, email, role FROM users WHERE user_id = %s",
+                         (user_id,))
+        if user is None:
+            raise DatabaseError(f"User #{user_id} not found")
+        if user["role"] != "UNDERGRAD":
+            raise DatabaseError("Only undergraduate students join lab sessions.")
+        if (_normalize_text(full_name) != _normalize_text(user["full_name"])
+                or email.strip().lower() != user["email"].lower()):
+            raise DatabaseError("Name or e-mail does not match your account.")
+
+        session = self._one(
+            """SELECT reservation_id, template_id, start_time, end_time, status FROM reservations
+               WHERE reservation_id = %s AND purpose = 'COURSE' AND session_id IS NULL""",
+            (session_id,),
+        )
+        if session is None:
+            raise DatabaseError(f"Lab session #{session_id} not found")
+
+        free = self._all(
+            """SELECT a.asset_id, a.name FROM reservation_items b JOIN assets a ON a.asset_id = b.asset_id
+               WHERE b.reservation_id = %s AND a.name LIKE 'Lab Bench%%'
+                 AND NOT EXISTS (SELECT 1 FROM reservations m
+                                 JOIN reservation_items mi ON mi.reservation_id = m.reservation_id
+                                 WHERE m.session_id = %s AND mi.asset_id = b.asset_id
+                                   AND m.status IN ('PENDING_APPROVAL', 'APPROVED', 'CHECKED_IN', 'REPORTED'))
+               ORDER BY a.name""",
+            (session_id, session_id),
+        )
+        if bench_id is None:
+            if not free:
+                raise DatabaseError("This lab session is full (no free bench).")
+            bench = free[0]
+        else:
+            bench = next((b for b in free if b["asset_id"] == bench_id), None)
+            if bench is None:
+                raise DatabaseError("This bench is not part of the session or is already taken.")
+
+        items = [(bench["asset_id"], 1)] + [
+            (m["asset_id"], m["qty"]) for m in self.get_template_materials(session["template_id"])
+            if m["category"] != "DEVICE"
+        ]
+        res = self.create_reservation(user_id, session["template_id"], "COURSE",
+                                      session["start_time"], session["end_time"], items,
+                                      session_id=session_id)
+        return {**res, "bench_id": bench["asset_id"], "bench": bench["name"]}
+
+    # ------------------------------------------------------------------
+    # Inbox (in-app "e-mail" notifications) — v2.3
+    # ------------------------------------------------------------------
+    def get_inbox(self, user_id: int, unread_only: bool = False, limit: int = 50) -> list[dict]:
+        """Notifications that are already due (deliver_at <= now), newest first.
+        Fields: notification_id, type, recipient_email, title, body, deliver_at,
+        read_at, is_read, reservation_id."""
+        return self._all(
+            """SELECT notification_id, reservation_id, type, recipient_email, title, body,
+                      deliver_at, read_at, (read_at IS NOT NULL) AS is_read
+               FROM notifications
+               WHERE user_id = %s AND deliver_at <= now() AND (NOT %s OR read_at IS NULL)
+               ORDER BY deliver_at DESC, notification_id DESC
+               LIMIT %s""",
+            (user_id, unread_only, limit),
+        )
+
+    def get_unread_count(self, user_id: int) -> int:
+        """Number for the red badge on the inbox button."""
+        row = self._one(
+            """SELECT count(*) AS n FROM notifications
+               WHERE user_id = %s AND deliver_at <= now() AND read_at IS NULL""",
+            (user_id,),
+        )
+        return int(row["n"]) if row else 0
+
+    def mark_notification_read(self, notification_id: int, user_id: int) -> None:
+        """Mark one message as read (user_id makes sure users only touch their own inbox)."""
+        self._one(
+            """UPDATE notifications SET read_at = COALESCE(read_at, now())
+               WHERE notification_id = %s AND user_id = %s RETURNING notification_id""",
+            (notification_id, user_id),
+        )
+
+    def mark_all_notifications_read(self, user_id: int) -> None:
+        self._one(
+            """UPDATE notifications SET read_at = now()
+               WHERE user_id = %s AND read_at IS NULL AND deliver_at <= now()
+               RETURNING user_id""",
+            (user_id,),
+        )
+
+    # ------------------------------------------------------------------
+    # History — v2.3
+    # ------------------------------------------------------------------
+    def get_session_history(self, from_date: Optional[date] = None, to_date: Optional[date] = None,
+                            instructor_id: Optional[int] = None) -> list[dict]:
+        """Lab session records (v_session_history): date, time, room, instructor, experiment,
+        target group, registered / completed students. Filters are optional; newest first."""
+        return self._all(
+            """SELECT * FROM v_session_history
+               WHERE (%s::date IS NULL OR session_date >= %s::date)
+                 AND (%s::date IS NULL OR session_date <= %s::date)
+                 AND (%s::int  IS NULL OR instructor_id = %s::int)
+               ORDER BY start_time DESC""",
+            (from_date, from_date, to_date, to_date, instructor_id, instructor_id),
+        )
+
+    def get_asset_history(self, asset_id: int, limit: int = 100) -> list[dict]:
+        """When and in which experiment an asset was used / consumed / broken, when it became
+        faulty or was restocked. Fields: event_id, event_type, quantity, unit, created_at,
+        experiment, user_name, reservation_id, note."""
+        return self._all(
+            """SELECT e.event_id, e.event_type, e.quantity, a.unit, e.created_at,
+                      t.name AS experiment, u.full_name AS user_name, e.reservation_id, e.note
+               FROM asset_events e
+               JOIN assets a ON a.asset_id = e.asset_id
+               LEFT JOIN reservations r         ON r.reservation_id = e.reservation_id
+               LEFT JOIN experiment_templates t ON t.template_id = r.template_id
+               LEFT JOIN users u                ON u.user_id = e.user_id
+               WHERE e.asset_id = %s
+               ORDER BY e.created_at DESC, e.event_id DESC
+               LIMIT %s""",
+            (asset_id, limit),
+        )
 
     # ------------------------------------------------------------------
     # Alerts — FR-09 (data source for the Observer panel)
