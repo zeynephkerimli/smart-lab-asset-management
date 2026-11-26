@@ -62,6 +62,7 @@ db = get_db()          # uygulama boyunca tek ortak bağlantı
 | Alan | Değerler |
 |---|---|
 | `role` | `UNDERGRAD`, `GRAD`, `INSTRUCTOR`, `LAB_ADMIN` |
+| `semester` | `FALL`, `SPRING` |
 | notification `type` | `REQUEST_RECEIVED`, `JOIN_REQUEST`, `REGISTRATION_CONFIRMED`, `REQUEST_REJECTED`, `SESSION_REMINDER` |
 | asset event `event_type` | `USED`, `CONSUMED`, `BROKEN`, `FAULT_REPORTED`, `STATUS_CHANGED`, `RESTOCKED` |
 | `category` | `DEVICE`, `GLASSWARE`, `CHEMICAL` |
@@ -99,9 +100,9 @@ db = get_db()          # uygulama boyunca tek ortak bağlantı
 
 | Kullanıcı | Rol | Giriş bilgisi (kullanıcı adı) | Şifre |
 |---|---|---|---|
-| Ayşe Yılmaz | UNDERGRAD (3. sınıf, 5. yarıyıl) | `220101001` (okul no) | `1234` |
-| Can Arslan | UNDERGRAD (3. sınıf, 5. yarıyıl) | `220101002` (okul no) | `1234` |
-| Deniz Kara | UNDERGRAD (2. sınıf, 3. yarıyıl) | `230101007` (okul no) | `1234` |
+| Ayşe Yılmaz | UNDERGRAD (3. sınıf, FALL) | `220101001` (okul no) | `1234` |
+| Can Arslan | UNDERGRAD (3. sınıf, FALL) | `220101002` (okul no) | `1234` |
+| Deniz Kara | UNDERGRAD (2. sınıf, FALL) | `230101007` (okul no) | `1234` |
 | Zeynep Demir | GRAD | `GR2401005` (okul no) | `1234` |
 | Prof. Dr. Elif Kaya | INSTRUCTOR | `elif.kaya@example.edu` (e-posta) | `1234` |
 | Dr. Ali Şahin | INSTRUCTOR | `ali.sahin@example.edu` (e-posta) | `1234` |
@@ -133,15 +134,15 @@ ID'si bilinen kullanıcının bilgileri (şifre hariç).
 #### `get_users(role=None) -> list[dict]`  *(Lab Admin)*
 Kullanıcı listesi; `role` verilirse filtreler (`"UNDERGRAD"` …).
 
-Kullanıcı bilgilerinde (dönen dict'lerde) ayrıca şu alanlar var: `phone` (isteğe bağlı), `class_year` (1–4) ve `semester` (1–8). Son ikisi **yalnızca lisans öğrencilerinde** dolu; diğer rollerde `None`. Yarıyıl sınıfla uyumlu olmalı: 2. sınıf → 3. veya 4. yarıyıl.
+Kullanıcı bilgilerinde (dönen dict'lerde) ayrıca şu alanlar var: `phone` (isteğe bağlı), `class_year` (1–4) ve `semester` (**`FALL`** = güz dönemi, **`SPRING`** = bahar dönemi). Son ikisi **yalnızca lisans öğrencilerinde** dolu; diğer rollerde `None`. Örnek: 3. sınıf + `FALL` = 5. yarıyıl. Fonksiyonlar `"fall"`, `"Güz"`, `"bahar"` gibi yazımları da kabul edip `FALL` / `SPRING`'e çevirir; eski usul sayı verilirse tek sayı → `FALL`, çift sayı → `SPRING` olur.
 
 #### `add_user(full_name, school_no, email, role, password, department="Chemistry", phone=None, class_year=None, semester=None) -> dict`  *(Lab Admin)*
 Yeni kullanıcı ekler; şifre yalnızca özet olarak kaydedilir.
 ```python
 db.add_user("Ece Ak", "240101009", "ece.ak@example.edu", "UNDERGRAD", "gecici123",
-            class_year=1, semester=1, phone="0555 111 2233")
+            class_year=1, semester="FALL", phone="0555 111 2233")
 ```
-- Sınıfla uyumsuz yarıyıl (2. sınıf + 7. yarıyıl) → `DatabaseError("Semester does not match the class year …")`
+- `FALL` / `SPRING` dışında bir dönem (ör. `"summer"`) → `DatabaseError("Semester must be FALL or SPRING.")`
 - Personele sınıf / yarıyıl → `DatabaseError("Class year / semester can only be set for undergraduate students.")`
 - Aynı `school_no` veya e-posta (büyük/küçük harf fark etmez) → `DatabaseError("This record already exists …")`
 - Geçersiz e-posta → `DatabaseError("E-mail address is not valid.")`
@@ -151,7 +152,8 @@ db.add_user("Ece Ak", "240101009", "ece.ak@example.edu", "UNDERGRAD", "gecici123
 `full_name`, `school_no`, `email`, `role`, `department`, `phone`, `class_year`, `semester` alanlarını günceller. **Şifre bununla değişmez.**
 ```python
 db.update_user(1, email="ayse.y@example.edu")
-db.update_user(1, class_year=4, semester=7)      # yeni dönemde sınıf atlatma
+db.update_user(1, semester="SPRING")                # bahar dönemine geçiş
+db.update_user(1, class_year=4, semester="FALL")   # yeni yıl: 4. sınıf güz
 ```
 
 #### `set_user_email(user_id, email) -> dict`

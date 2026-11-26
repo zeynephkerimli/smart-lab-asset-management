@@ -6,6 +6,7 @@
 --    * reservations.session_id  (undergraduates join instructor-led lab sessions)
 --    * new statuses CHECKED_IN / REPORTED / COMPLETED / CANCELLED
 --    * lab benches are DEVICE assets, assets.breakage_threshold (BR-05)
+--  v2.4 (2026-11-26): users.semester is now FALL / SPRING (enum semester_term) instead of 1-8
 --  v2.3 (2026-11-25): users.phone/class_year/semester, reservations.room/target_group/
 --                     target_class_year, reservation_items.reported_at, NEW tables
 --                     notifications (in-app inbox) + asset_events (asset history log),
@@ -34,7 +35,7 @@ DROP TABLE IF EXISTS asset_events, notifications, feedback_petitions, reservatio
 DROP FUNCTION IF EXISTS fn_available_qty, fn_check_item_availability, fn_log_checkout_events CASCADE;
 DROP TYPE  IF EXISTS role, asset_category, unit, asset_status, purpose,
                      reservation_status, feedback_type, feedback_status,
-                     notification_type, asset_event_type CASCADE;
+                     notification_type, asset_event_type, semester_term CASCADE;
 
 -- ---------------------------------------------------------------------
 -- 1) ENUMS (glossary values)
@@ -49,6 +50,7 @@ CREATE TYPE reservation_status AS ENUM ('PENDING_APPROVAL', 'APPROVED', 'CHECKED
 CREATE TYPE feedback_type      AS ENUM ('FAULT_DAMAGE', 'MATERIAL_REQUEST',
                                         'SUGGESTION_COMPLAINT', 'PETITION');
 CREATE TYPE feedback_status    AS ENUM ('OPEN', 'IN_REVIEW', 'RESOLVED');
+CREATE TYPE semester_term      AS ENUM ('FALL', 'SPRING');          -- v2.4
 CREATE TYPE notification_type  AS ENUM ('REQUEST_RECEIVED', 'JOIN_REQUEST', 'REGISTRATION_CONFIRMED',
                                         'REQUEST_REJECTED', 'SESSION_REMINDER');
 CREATE TYPE asset_event_type   AS ENUM ('USED', 'CONSUMED', 'BROKEN', 'FAULT_REPORTED',
@@ -67,13 +69,9 @@ CREATE TABLE users (
     password_hash  CHAR(64)     NOT NULL,                  -- SHA-256 hex, never plain text
     phone          VARCHAR(20),                            -- v2.3: contact (optional)
     class_year     SMALLINT,                               -- v2.3: undergrad class 1-4
-    semester       SMALLINT,                               -- v2.3: current semester 1-8
+    semester       semester_term,                          -- v2.4: current term FALL / SPRING
     CONSTRAINT chk_email_format CHECK (email ~* '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'),
     CONSTRAINT chk_class_year   CHECK (class_year IS NULL OR class_year BETWEEN 1 AND 4),
-    CONSTRAINT chk_semester     CHECK (semester IS NULL OR semester BETWEEN 1 AND 8),
-    -- class 2 -> semester 3 or 4, class 3 -> semester 5 or 6 ...
-    CONSTRAINT chk_semester_matches_year CHECK (class_year IS NULL OR semester IS NULL
-                                                OR semester IN (2 * class_year - 1, 2 * class_year)),
     -- class / semester only for undergraduates
     CONSTRAINT chk_class_only_undergrad CHECK (role = 'UNDERGRAD' OR (class_year IS NULL AND semester IS NULL))
 );
@@ -599,13 +597,13 @@ ORDER BY r.start_time;
 -- Every seed user's password is: 1234  (stored as its SHA-256 hash, never as plain text)
 -- =====================================================================
 INSERT INTO users (full_name, school_no, email, role, department, password_hash, phone, class_year, semester) VALUES
- ('Ayşe Yılmaz',        '220101001', 'ayse.yilmaz@example.edu',  'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), '0555 000 0001', 3, 5),
- ('Can Arslan',         '220101002', 'can.arslan@example.edu',   'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), NULL,            3, 5),
+ ('Ayşe Yılmaz',        '220101001', 'ayse.yilmaz@example.edu',  'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), '0555 000 0001', 3, 'FALL'),
+ ('Can Arslan',         '220101002', 'can.arslan@example.edu',   'UNDERGRAD',  'Chemical Engineering', encode(sha256('1234'), 'hex'), NULL,            3, 'FALL'),
  ('Zeynep Demir',       'GR2401005', 'zeynep.demir@example.edu', 'GRAD',       'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
  ('Prof. Dr. Elif Kaya','IN0001',    'elif.kaya@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
  ('Dr. Ali Şahin',      'IN0002',    'ali.sahin@example.edu',    'INSTRUCTOR', 'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
  ('Mehmet Öztürk',      'LA0001',    'mehmet.ozturk@example.edu','LAB_ADMIN',  'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            NULL, NULL),
- ('Deniz Kara',         '230101007', 'deniz.kara@example.edu',   'UNDERGRAD',  'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            2, 3);
+ ('Deniz Kara',         '230101007', 'deniz.kara@example.edu',   'UNDERGRAD',  'Chemistry',            encode(sha256('1234'), 'hex'), NULL,            2, 'FALL');
 
 INSERT INTO assets (name, brand, serial_no, category, unit, current_stock, critical_threshold,
                     breakage_count, breakage_threshold, status) VALUES

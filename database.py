@@ -76,14 +76,12 @@ def _clean_message(exc: Exception) -> str:
                 "or serial_no is taken).")
     if "chk_email_format" in msg:
         return "E-mail address is not valid."
-    if "chk_semester_matches_year" in msg:
-        return "Semester does not match the class year (class 2 -> semester 3 or 4, ...)."
     if "chk_class_only_undergrad" in msg:
         return "Class year / semester can only be set for undergraduate students."
     if "chk_class_year" in msg or "chk_target_class" in msg:
         return "Class year must be between 1 and 4."
-    if "chk_semester" in msg:
-        return "Semester must be between 1 and 8."
+    if "semester_term" in msg:
+        return "Semester must be FALL or SPRING."
     return msg
 
 
@@ -94,6 +92,27 @@ def _normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     return " ".join(value.casefold().split())
+
+
+_SEMESTER_NAMES = {"FALL": "FALL", "AUTUMN": "FALL", "GUZ": "FALL", "GÜZ": "FALL",
+                   "SPRING": "SPRING", "BAHAR": "SPRING"}
+
+
+def normalize_semester(value: Any) -> Optional[str]:
+    """'fall' / 'Güz' / 'FALL' -> 'FALL', 'spring' / 'Bahar' -> 'SPRING', None -> None.
+    Old numeric semesters are still accepted: odd (1, 3, 5, 7) -> FALL, even -> SPRING."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, int):
+        if not 1 <= value <= 8:
+            raise DatabaseError("Semester must be FALL or SPRING.")
+        return "FALL" if value % 2 == 1 else "SPRING"
+    key = str(value).strip().upper()
+    if key.isdigit():
+        return normalize_semester(int(key))
+    if key not in _SEMESTER_NAMES:
+        raise DatabaseError("Semester must be FALL or SPRING.")
+    return _SEMESTER_NAMES[key]
 
 
 def hash_password(password: str) -> str:
@@ -205,9 +224,9 @@ class Database:
     def add_user(self, full_name: str, school_no: str, email: str, role: str,
                  password: str, department: str = "Chemistry",
                  phone: Optional[str] = None, class_year: Optional[int] = None,
-                 semester: Optional[int] = None) -> dict:
+                 semester: Optional[str] = None) -> dict:
         """Create a user; the password is stored only as its SHA-256 hash.
-        class_year (1-4) / semester (1-8) only for UNDERGRAD."""
+        class_year (1-4) / semester ("FALL" or "SPRING") only for UNDERGRAD."""
         if len(password) < 4:
             raise DatabaseError("Password must be at least 4 characters.")
         return self._one(
@@ -215,11 +234,13 @@ class Database:
                                    phone, class_year, semester)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {USER_PUBLIC_COLUMNS}""",
             (full_name.strip(), school_no.strip(), email.strip(), role, department,
-             hash_password(password), phone, class_year, semester),
+             hash_password(password), phone, class_year, normalize_semester(semester)),
         )
 
     def update_user(self, user_id: int, **fields: Any) -> dict:
         """Change full_name / school_no / email / role / department (not the password)."""
+        if "semester" in fields:
+            fields["semester"] = normalize_semester(fields["semester"])
         unknown = set(fields) - set(USER_EDITABLE_COLUMNS)
         if unknown or not fields:
             raise DatabaseError(f"Invalid user update fields: {', '.join(sorted(unknown)) or 'none'}")
