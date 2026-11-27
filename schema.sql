@@ -6,6 +6,8 @@
 --    * reservations.session_id  (undergraduates join instructor-led lab sessions)
 --    * new statuses CHECKED_IN / REPORTED / COMPLETED / CANCELLED
 --    * lab benches are DEVICE assets, assets.breakage_threshold (BR-05)
+--  v2.5 (2026-11-27): Inbox messages also for research / thesis bookings (booking confirmed
+--                     + 1 hour reminder) — trg_fn_reservation_notifications
 --  v2.4 (2026-11-26): users.semester is now FALL / SPRING (enum semester_term) instead of 1-8
 --  v2.3 (2026-11-25): users.phone/class_year/semester, reservations.room/target_group/
 --                     target_class_year, reservation_items.reported_at, NEW tables
@@ -415,19 +417,66 @@ FOR EACH ROW EXECUTE FUNCTION trg_fn_reservation_rules();
 --   approved      -> REGISTRATION_CONFIRMED + SESSION_REMINDER (visible 1 hour before start)
 --   rejected      -> REQUEST_REJECTED
 --   cancelled     -> the not-yet-visible reminder is removed
+-- v2.5: also research / thesis bookings (no lab session, GRAD or INSTRUCTOR)
+--   booked (APPROVED) -> REGISTRATION_CONFIRMED "Your booking is confirmed"
+--                        + SESSION_REMINDER (visible 1 hour before start)
+--   cancelled         -> the not-yet-visible reminder is removed
 CREATE OR REPLACE FUNCTION trg_fn_reservation_notifications() RETURNS trigger AS $$
 DECLARE
-    u      users%ROWTYPE;          -- student
+    u      users%ROWTYPE;          -- student / booking owner
     ins    users%ROWTYPE;          -- session instructor
     s      reservations%ROWTYPE;   -- lab session
     v_exp  TEXT;
     v_when TEXT;
     v_room TEXT;
     v_info TEXT;
+    v_new  BOOLEAN;                -- v2.5: booking has just become APPROVED
 BEGIN
+    -- -----------------------------------------------------------------
+    -- v2.5: research / thesis booking without a lab session
+    -- -----------------------------------------------------------------
     IF NEW.session_id IS NULL THEN
-        RETURN NULL;               -- only members of instructor-led lab sessions
+        IF NEW.purpose NOT IN ('RESEARCH', 'THESIS') THEN
+            RETURN NULL;           -- the instructor's own lab session: no message
+        END IF;
+        SELECT * INTO u FROM users WHERE user_id = NEW.user_id;
+        SELECT name INTO v_exp FROM experiment_templates WHERE template_id = NEW.template_id;
+        v_when := to_char(NEW.start_time AT TIME ZONE 'Europe/Istanbul', 'DD.MM.YYYY HH24:MI') || '-'
+               || to_char(NEW.end_time   AT TIME ZONE 'Europe/Istanbul', 'HH24:MI');
+        v_info := format(E'Experiment: %s\nPurpose: %s\nDate / time: %s\nBooking no: #%s',
+                         v_exp, initcap(NEW.purpose::text), v_when, NEW.reservation_id);
+
+        IF TG_OP = 'INSERT' THEN
+            v_new := NEW.status = 'APPROVED';
+        ELSE
+            v_new := NEW.status = 'APPROVED' AND OLD.status IS DISTINCT FROM 'APPROVED';
+        END IF;
+
+        IF v_new AND NEW.end_time > now() THEN
+            INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body)
+            VALUES (u.user_id, NEW.reservation_id, 'REGISTRATION_CONFIRMED', u.email,
+                    'Your booking is confirmed',
+                    format(E'Dear %s,\n\nYour booking below is confirmed.\n\n%s' ||
+                           E'\n\nPlease check in with the QR code of your device or bench when it starts.\n\nSmart Lab',
+                           u.full_name, v_info));
+            IF NEW.start_time > now() THEN
+                INSERT INTO notifications (user_id, reservation_id, type, recipient_email, title, body, deliver_at)
+                VALUES (u.user_id, NEW.reservation_id, 'SESSION_REMINDER', u.email,
+                        'Reminder: your booking starts in 1 hour',
+                        format(E'Dear %s,\n\nThis is a reminder that your booking starts in 1 hour.\n\n%s\n\nSmart Lab',
+                               u.full_name, v_info),
+                        GREATEST(now(), NEW.start_time - INTERVAL '1 hour'));
+            END IF;
+        ELSIF TG_OP = 'UPDATE' AND NEW.status = 'CANCELLED' AND OLD.status IS DISTINCT FROM 'CANCELLED' THEN
+            DELETE FROM notifications
+            WHERE reservation_id = NEW.reservation_id AND type = 'SESSION_REMINDER' AND deliver_at > now();
+        END IF;
+        RETURN NULL;
     END IF;
+
+    -- -----------------------------------------------------------------
+    -- lab-session members (unchanged since v2.3)
+    -- -----------------------------------------------------------------
     SELECT * INTO u   FROM users WHERE user_id = NEW.user_id;
     SELECT * INTO s   FROM reservations WHERE reservation_id = NEW.session_id;
     SELECT * INTO ins FROM users WHERE user_id = s.user_id;

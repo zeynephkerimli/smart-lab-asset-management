@@ -512,7 +512,11 @@ Gerçek e-posta gönderilmez (UML Guide: harici SMTP kapsam dışı). Bildirimle
 | Akademisyen onaylar | Öğrenci | `REGISTRATION_CONFIRMED` ("kaydınız başarıyla gerçekleşti") | Hemen |
 | 〃 | Öğrenci | `SESSION_REMINDER` | **Oturumdan 1 saat önce** |
 | Akademisyen reddeder | Öğrenci | `REQUEST_REJECTED` | Hemen |
+| YL öğrencisi / akademisyen araştırma veya tez rezervasyonu yapar (v2.5, oturumsuz) | Rezervasyon sahibi | `REGISTRATION_CONFIRMED` ("Your booking is confirmed") | Hemen |
+| 〃 | Rezervasyon sahibi | `SESSION_REMINDER` ("Your booking starts in 1 hour") | **Başlamadan 1 saat önce** |
 | Rezervasyon iptal edilir | — | Henüz görünmemiş hatırlatma silinir | — |
+
+> v2.5: Oturumsuz rezervasyonlar (`RESEARCH` / `THESIS`) da mesaj alır; yeni tür eklenmedi, mevcut `REGISTRATION_CONFIRMED` ve `SESSION_REMINDER` kullanılır. Mevcut veritabanına `migration_v2_5_booking_notifications.sql` bir kez çalıştırılarak eklenir.
 
 Hatırlatma için zamanlayıcı gerekmez: onay anında `deliver_at = başlangıç − 1 saat` ile kaydedilir; Inbox yalnızca zamanı gelmiş (`deliver_at <= şimdi`) mesajları gösterir.
 
