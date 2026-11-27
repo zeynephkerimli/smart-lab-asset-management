@@ -1509,6 +1509,7 @@ class CardGrid(ctk.CTkFrame):
         return len(wanted), len(matches)
 
     def _relayout(self, width: int, force: bool = False) -> None:
+        width = int(width / self._get_widget_scaling())     # Windows ekran ölçeği (ör. %125)
         cols = max(1, (max(width, GRID_W) + self.gap) // (GRID_W + self.gap))
         if cols == self.cols and not force:
             return
@@ -1761,7 +1762,7 @@ class HomePage(MenuPage):
                            s["reported"] > 0 or s["end_time"] <= now),
                        "done": lambda s: s["status"] == "COMPLETED"})
         return dict(
-            new="Add New Asset", new_tab="inventory", recents_title="Stock & breakage alerts",
+            new="Add New Asset", new_tab="assets", recents_title="Stock & breakage alerts",
             recents_tab="alerts", recents_empty="No alerts. Every stock level is fine.",
             recent_card=self._alert_card,
             grid_title="Inventory", search_hint="Search inventory by name, serial or QR",
@@ -2029,12 +2030,41 @@ class ComingSoonPage(MenuPage):
         tag_chip(inner, "Coming soon", PINK).pack(anchor="w")
         ctk.CTkLabel(inner, text=text, font=font(14), text_color=TEXT, wraplength=640,
                      justify="left").pack(anchor="w", pady=(10, 4))
-        picked = kwargs.get("asset") or kwargs.get("reservation") or kwargs.get("session")
+        picked = (kwargs.get("asset") or kwargs.get("reservation") or kwargs.get("session")
+                  or kwargs.get("template"))
         if picked:
             name = picked.get("name") or picked.get("template") or picked.get("experiment") or ""
             ctk.CTkLabel(inner, text=f"Selected on Home: {name}", font=font(13), text_color=MUTED).pack(anchor="w")
         link(inner, " Back to Home", lambda: self.go("home"), image=icon("chev_left", MOSS, 12),
              underline=False).pack(anchor="w", pady=(12, 0))
+
+
+# Tabs built by Member 1 in their own files (inventory_screens.py, templates_screen.py,
+# asset_management_screen.py). This page only adds the header and passes the app hooks.
+MEMBER1_TABS = ("inventory", "templates", "assets")
+
+
+class Member1Page(MenuPage):
+    """Inventory (GRAD, INSTRUCTOR, LAB_ADMIN), Experiment Templates (all roles),
+    Asset Management (LAB_ADMIN). kwargs from Home (e.g. asset=...) go to the screen."""
+
+    def build(self, tab: str = "inventory", **kwargs):
+        from asset_management_screen import AssetManagementPage     # Member 1's files
+        from inventory_screens import InventoryPage
+        from templates_screen import ExperimentTemplatesPage
+        screens = {"inventory": ("Inventory", InventoryPage),
+                   "templates": ("Experiment Templates", ExperimentTemplatesPage),
+                   "assets": ("Asset Management", AssetManagementPage)}
+        title, screen = screens[tab]
+        self.tab, self.window_title = tab, title
+        self.header(title)
+        if tab == "templates":
+            # "Use this template" -> Member 2's booking form (GRAD) / session form (INSTRUCTOR)
+            target = {"GRAD": "bookings", "INSTRUCTOR": "sessions"}.get(self.user["role"])
+            if target:
+                kwargs["on_use_template"] = lambda t, start, end: self.go(
+                    target, template={**t, "start": start, "end": end})
+        screen(self, self.user, run_task=self.app.run_task, **kwargs).pack(fill="both", expand=True)
 
 
 # =====================================================================
@@ -2213,7 +2243,6 @@ class MenuRail(ctk.CTkFrame):
         ctk.CTkLabel(out, text="", image=icon("logout", TEXT, 20), height=22).pack()
         ctk.CTkLabel(out, text="Sign out", font=font(12, bold=True), height=15).pack()
         bind_all(out, "<Button-1>", lambda _e: app.sign_out())
-
     def set_active(self, key: str) -> None:
         for k, (img, lbl, icon_name, _b) in self.items.items():
             color = MOSS if k == key else TEXT
@@ -2236,7 +2265,7 @@ class MenuRail(ctk.CTkFrame):
 class SmartLabApp(ctk.CTk):
     PAGES = {"start": StartPage, "signin": SignInPage, "signup": SignUpPage,
              "reset": ResetPage, "help": HelpPage,
-             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage}
+             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page}
 
     def __init__(self, auth: Optional[AuthService] = None):
         ctk.set_appearance_mode("light")
@@ -2356,9 +2385,11 @@ class SmartLabApp(ctk.CTk):
         self._badge_job = self.after(30000, self.refresh_badges)
 
     def show_tab(self, key: str, **kwargs) -> None:
-        """Open a tab of the left menu: home | inbox | any other key -> coming-soon page."""
+        """Open a tab of the left menu: home | inbox | Member 1 tabs | other keys -> coming-soon page."""
         if key in ("home", "inbox"):
             self.show(key, **kwargs)
+        elif key in MEMBER1_TABS:
+            self.show("member1", tab=key, **kwargs)
         else:
             self.show("tab", tab=key, **kwargs)
 
