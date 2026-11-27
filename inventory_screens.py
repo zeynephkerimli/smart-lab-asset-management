@@ -26,9 +26,9 @@ from typing import Any, Callable, Optional
 import customtkinter as ctk
 
 from database import DatabaseError, get_db
-from inventory_common import (AMBER, BG, BORDER, CARD, CATEGORY_COLORS, CATEGORY_LABELS, GREEN,
+from inventory_common import (AMBER, BG, BORDER, CARD, CATEGORY_BUTTON, CATEGORY_COLORS, CATEGORY_LABELS, GREEN,
                               GREY, IMAGE_BG, MONO, MUTED, PRIMARY, PRIMARY_HOVER, RED, TEXT, TRACK,
-                              Chip, alerts_for, asset_image, badge, bring_to_front, fmt_qty, font,
+                              Chip, alerts_for, asset_image, badge, box, bring_to_front, fmt_qty, font,
                               kind, num, print_label, qr_ctk_image, refresh_when_downloaded,
                               demo, run_async, status_chip, stock_fraction,
                               widget_scaling)
@@ -50,18 +50,20 @@ class AssetCard(ctk.CTkFrame):
         a = asset
         k = kind(a)
 
-        ctk.CTkLabel(self, text=a["serial_no"], font=ctk.CTkFont(family=MONO, size=12),
-                     text_color=MUTED, anchor="w").pack(fill="x", padx=12, pady=(10, 4))
+        top = box(self)                                   # serial no.  ·  status chip
+        top.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(top, text=a["serial_no"], font=ctk.CTkFont(family=MONO, size=12),
+                     text_color=MUTED, anchor="w").pack(side="left")
+        status_chip(top, a["status"]).pack(side="right")
 
-        # square photo / icon + status chip on top of it
-        box = ctk.CTkFrame(self, width=IMG, height=IMG, fg_color=IMAGE_BG, corner_radius=10)
-        box.pack(padx=12)
-        box.pack_propagate(False)
-        self.image_label = ctk.CTkLabel(box, text="", image=asset_image(a, IMG))
+        # square photo / icon (the picture itself has rounded corners)
+        pic = box(self, width=IMG, height=IMG)
+        pic.pack(padx=12)
+        pic.pack_propagate(False)
+        self.image_label = ctk.CTkLabel(pic, text="", image=asset_image(a, IMG))
         self.image_label.place(relx=0.5, rely=0.5, anchor="center")
         refresh_when_downloaded(self.image_label, a, IMG)
-        status_chip(box, a["status"]).place(x=8, y=8)
-        for w in (box, self.image_label):
+        for w in (pic, self.image_label):
             w.bind("<Button-1>", lambda _e: on_details(self.asset))
             w.configure(cursor="hand2")
 
@@ -105,8 +107,9 @@ class AssetCard(ctk.CTkFrame):
 
         btns = ctk.CTkFrame(self, fg_color="transparent", width=1, height=1)
         btns.pack(fill="x", padx=12, pady=(10, 12))
-        ctk.CTkButton(btns, text="Details", height=34, corner_radius=17, fg_color=PRIMARY,
-                      hover_color=PRIMARY_HOVER, font=font(13, "bold"),
+        fill, hover, label = CATEGORY_BUTTON[k]          # same colour as the category chip
+        ctk.CTkButton(btns, text="Details", height=34, corner_radius=17, fg_color=fill,
+                      hover_color=hover, text_color=label, font=font(13, "bold"),
                       command=lambda: on_details(self.asset)).pack(side="left", fill="x", expand=True)
         ctk.CTkButton(btns, text="QR", width=44, height=34, corner_radius=17, fg_color=CARD,
                       border_width=1, border_color=BORDER, text_color=TEXT, hover_color="#EEEEEE",
@@ -343,7 +346,7 @@ class AssetDetailDialog(ctk.CTkToplevel):
         # ---------- left column: photo + QR ----------
         left = ctk.CTkFrame(self.body, fg_color="transparent", width=320)
         left.pack(side="left", fill="y", padx=(22, 10), pady=22)
-        img_box = ctk.CTkFrame(left, width=300, height=300, fg_color=IMAGE_BG, corner_radius=14)
+        img_box = box(left, width=300, height=300)
         img_box.pack()
         img_box.pack_propagate(False)
         photo = ctk.CTkLabel(img_box, text="", image=asset_image(a, 300))
@@ -478,7 +481,7 @@ class AssetDetailDialog(ctk.CTkToplevel):
     def edit(self) -> None:
         from asset_management_screen import AssetEditDialog     # lazy: avoids a circular import
 
-        def saved() -> None:
+        def saved(_row: Any = None) -> None:
             self.render()
             if self.on_changed:
                 self.on_changed()

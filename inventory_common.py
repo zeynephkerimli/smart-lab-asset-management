@@ -18,6 +18,8 @@ the asset's serial number, e.g.
     images/assets/DEV-BAL-001.jpg
     images/assets/BNC-01.png
 
+One photo can serve a whole group: BNC.png is used for BNC-01 ... BNC-06 (all
+lab benches) unless one of them has its own file.
 .png / .jpg / .jpeg / .webp are accepted. Assets without a local file use their
 photo_url (downloaded in the background); assets with neither get an icon.
 """
@@ -34,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 # ----------------------------------------------------------------------
 # Theme
@@ -59,6 +61,13 @@ CATEGORY_COLORS = {
     "CHEMICAL": "#E055C3",    # PINK
     "DEVICE": "#F2B100",      # AMBER
     "BENCH": "#5D8B4B",       # MOSS
+}
+# Details button of a card: (fill, hover, text). Dark text on the light colours keeps it readable.
+CATEGORY_BUTTON = {
+    "GLASSWARE": ("#5BB8E8", "#4AA8DA", "#0E3A52"),
+    "CHEMICAL": ("#E055C3", "#CC45AF", "#4A0F3E"),
+    "DEVICE": ("#F2B100", "#DDA200", "#4A3500"),
+    "BENCH": ("#5D8B4B", "#4E7740", "#FFFFFF"),
 }
 CATEGORY_LABELS = {"GLASSWARE": "Glassware", "CHEMICAL": "Chemical",
                    "DEVICE": "Device", "BENCH": "Lab Bench"}
@@ -139,10 +148,15 @@ _ctk_cache: dict[tuple, ctk.CTkImage] = {}
 
 
 def _local_photo(serial: str) -> Optional[Path]:
-    for ext in (".png", ".jpg", ".jpeg", ".webp", ".PNG", ".JPG", ".JPEG"):
-        p = IMAGE_DIR / f"{serial}{ext}"
-        if p.exists():
-            return p
+    """images/assets/<serial>.png, else a shared photo for a group of serials:
+    BNC-01 -> BNC.png (all lab benches),  GLS-ERL-250 -> GLS-ERL.png -> GLS.png."""
+    parts = serial.split("-")
+    for n in range(len(parts), 0, -1):
+        name = "-".join(parts[:n])
+        for ext in (".png", ".jpg", ".jpeg", ".webp", ".PNG", ".JPG", ".JPEG"):
+            p = IMAGE_DIR / f"{name}{ext}"
+            if p.exists():
+                return p
     return None
 
 
@@ -226,12 +240,33 @@ def placeholder_icon(k: str, size: int = 256) -> Image.Image:
     return img
 
 
+def rounded(img: Image.Image, radius_frac: float = 0.07) -> Image.Image:
+    """Same picture with transparent rounded corners, so no square corner pokes out of a
+    rounded card (CTk cannot clip a picture to a rounded frame)."""
+    img = img.convert("RGBA")
+    w, h = img.size
+    r = max(2, int(min(w, h) * radius_frac))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=r, fill=255)
+    img.putalpha(ImageChops.multiply(img.getchannel("A"), mask))
+    return img
+
+
+_rounded_cache: dict[tuple, Image.Image] = {}
+
+
 def asset_image(asset: dict, size: int) -> ctk.CTkImage:
-    """Square CTkImage for the asset (photo if available, else its category icon)."""
+    """Square CTkImage with rounded corners: the photo if available, else the category icon."""
     photo = get_photo(asset)
     key = (asset.get("serial_no"), size, photo is not None)
     if key not in _ctk_cache:
-        pil = photo if photo is not None else placeholder_icon(kind(asset))
+        src_key = (asset.get("serial_no"), photo is not None, kind(asset))
+        if src_key not in _rounded_cache:
+            src = photo if photo is not None else placeholder_icon(kind(asset))
+            if max(src.size) > 640:                      # big photos: shrink once, round once
+                src = src.resize((640, 640), Image.LANCZOS)
+            _rounded_cache[src_key] = rounded(src)
+        pil = _rounded_cache[src_key]
         _ctk_cache[key] = ctk.CTkImage(light_image=pil, dark_image=pil, size=(size, size))
     return _ctk_cache[key]
 
