@@ -14,6 +14,8 @@ Sections (each member edits only their own section, Risk R1):
     1) Shared: AppError, role rules                     — Member 2
     2) AuthService  (sign in / sign up / reset, FR-01)  — Member 2
     3) HomeService  (main menu data + Home buttons)     — Member 2
+    3b) ReservationService (Lab Sessions, Bookings,
+        Approvals, step 7)                              — Member 2
     4) Strategy (Check-Out stock calculation) and
        Observer (stock / breakage alerts)                — Member 3 (to be added)
 """
@@ -262,8 +264,9 @@ class HomeService:
         return {"recents": recents, "recents_total": total, "grid": sessions}
 
     def _graduate(self, user: dict) -> dict:
+        # v5: no inventory cards on Home any more (Member 1 shows them in the Inventory tab)
         recents, total = self._my_reservations(user)
-        return {"recents": recents, "recents_total": total, "grid": self._call(self.db.get_assets)}
+        return {"recents": recents, "recents_total": total, "grid": []}
 
     def _instructor(self, user: dict) -> dict:
         uid = user["user_id"]
@@ -298,19 +301,21 @@ class HomeService:
         return {"recents": pending[:4], "recents_total": len(pending), "grid": sessions}
 
     def _lab_admin(self, user: dict) -> dict:
-        assets = self._call(self.db.get_assets)
-        by_id = {a["asset_id"]: a for a in assets}
-        alerts = []
-        for al in self._call(self.db.get_stock_alerts):
-            alerts.append({**al, "asset": by_id.get(al["asset_id"], {})})
-        return {"recents": alerts[:4], "recents_total": len(alerts), "grid": assets}
+        # v5: no inventory cards on Home any more, only the alert cards
+        raw = self._call(self.db.get_stock_alerts)
+        ids = {al["asset_id"] for al in raw}
+        by_id = {a["asset_id"]: a for a in self._call(lambda: self.db.get_assets_by_ids(ids))}
+        alerts = [{**al, "asset": by_id.get(al["asset_id"], {})} for al in raw]
+        return {"recents": alerts[:6], "recents_total": len(alerts), "grid": []}
 
     # ---- Home buttons ----------------------------------------------------
-    def join_session(self, user: dict, session_id: int, full_name: str, email: str) -> dict:
+    def join_session(self, user: dict, session_id: int, full_name: str, email: str,
+                     bench_id: Optional[int] = None) -> dict:
         if not full_name.strip() or not email.strip():
             raise AppError("Please enter your full name and e-mail.", "empty")
         return self._call(lambda: self.db.join_session(user["user_id"], session_id,
-                                                       full_name.strip(), email.strip()))
+                                                       full_name.strip(), email.strip(),
+                                                       bench_id=bench_id))
 
     def approve(self, user: dict, reservation_id: int) -> dict:
         return self._call(lambda: self.db.approve_reservation(reservation_id, user["user_id"]))
@@ -346,6 +351,269 @@ class HomeService:
 
     def mark_all_read(self, user: dict) -> None:
         self._call(lambda: self.db.mark_all_notifications_read(user["user_id"]))
+
+
+# =====================================================================
+# 3b) RESERVATION SERVICE  (Lab Sessions, Bookings, Approvals — step 7)
+# =====================================================================
+ROOMS = ["Chemistry Lab A (Z-12)", "Chemistry Lab B (Z-14)"]
+ACTIVE_MEMBER = ("PENDING_APPROVAL", "APPROVED", "CHECKED_IN", "REPORTED")
+_DATE_FORMATS = ("%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%d-%m-%Y")
+
+
+def _parse_time(text: str) -> tuple[int, int]:
+    t = (text or "").strip().replace(".", ":")
+    if not t:
+        raise AppError("Please enter the start and end time, e.g. 14:00.", "empty")
+    try:
+        h, _, m = t.partition(":")
+        hour, minute = int(h), int(m or 0)
+    except ValueError:
+        raise AppError(f"'{text}' is not a time. Use HH:MM, e.g. 14:00.", "empty") from None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise AppError(f"'{text}' is not a time. Use HH:MM, e.g. 14:00.", "empty")
+    return hour, minute
+
+
+def parse_period(date_text: str, start_text: str, end_text: str) -> tuple[datetime, datetime]:
+    """'27/11/2026', '14:00', '16:00' -> two time-zone aware local datetimes."""
+    d = (date_text or "").strip()
+    if not d:
+        raise AppError("Please enter the date, e.g. 27/11/2026.", "empty")
+    day = None
+    for fmt in _DATE_FORMATS:
+        try:
+            day = datetime.strptime(d, fmt)
+            break
+        except ValueError:
+            continue
+    if day is None:
+        raise AppError(f"'{date_text}' is not a date. Use DD/MM/YYYY, e.g. 27/11/2026.", "empty")
+    sh, sm = _parse_time(start_text)
+    eh, em = _parse_time(end_text)
+    start = day.replace(hour=sh, minute=sm).astimezone()
+    end = day.replace(hour=eh, minute=em).astimezone()
+    if end <= start:
+        raise AppError("The end time must be after the start time.", "empty")
+    return start, end
+
+
+def _number(text, unit: str = "PIECE") -> float:
+    try:
+        q = float(str(text).replace(",", ".").replace("ml", "").strip())
+    except ValueError:
+        raise AppError(f"'{text}' is not a quantity. Enter a number, e.g. 2 or 50.", "empty") from None
+    if q <= 0:
+        raise AppError("Every quantity must be more than 0.", "empty")
+    if unit == "PIECE" and q != int(q):
+        raise AppError("Pieces must be a whole number.", "empty")
+    return q
+
+
+class ReservationService:
+    """«control» Step 7 forms: student joins a lab session with a bench, graduate
+    books benches/materials, instructor creates a session from a template and
+    approves the join requests (FR-03, FR-04, FR-05, FR-06, FR-11)."""
+
+    def __init__(self, base: AuthService):
+        self.base = base
+        self._materials: dict[int, list] = {}
+
+    @property
+    def db(self):
+        return self.base.db
+
+    def _call(self, func: Callable, *args, **kwargs):
+        return self.base._call(func, *args, **kwargs)
+
+    # ---- templates / assets (shared by the forms) -----------------------
+    def templates(self) -> list[dict]:
+        return self._call(self.db.get_templates)
+
+    def template_materials(self, template_id: int) -> list[dict]:
+        if template_id not in self._materials:
+            self._materials[template_id] = self._call(
+                lambda: self.db.get_template_materials(template_id))
+        return self._materials[template_id]
+
+    def assets(self) -> list[dict]:
+        return [a for a in self._call(self.db.get_assets) if not is_bench(a["name"])]
+
+    def all_benches(self) -> list[dict]:
+        return [a for a in self._call(lambda: self.db.get_assets("DEVICE")) if is_bench(a["name"])]
+
+    def free_benches(self, start: datetime, end: datetime) -> list[dict]:
+        return self._call(lambda: self.db.get_free_benches(start, end))
+
+    def availability(self, asset_ids, start: datetime, end: datetime) -> dict[int, float]:
+        return {a: self._call(lambda a=a: self.db.get_available_qty(a, start, end))
+                for a in asset_ids}
+
+    # ---- UNDERGRAD: Lab Sessions tab ------------------------------------
+    def week_sessions(self, user: dict) -> list[dict]:
+        today = datetime.now().astimezone().date()
+        out = []
+        for week, day in ((0, today), (1, today + timedelta(days=7))):
+            for s in self._call(lambda d=day: self.db.get_week_sessions(user["user_id"], d)):
+                s["week"] = week
+                s["materials"] = split_items(self.template_materials(s["template_id"]))[1]
+                out.append(s)
+        return out
+
+    def session_detail(self, user: dict, session: dict) -> dict:
+        """Benches of the session with their state (free / taken / mine) + the
+        materials every student gets from the template."""
+        sid = session["session_id"]
+        items = self._call(lambda: self.db.get_reservation_items(sid))
+        benches = [{"asset_id": i["asset_id"], "name": i["name"], "state": "free"}
+                   for i in items if is_bench(i["name"])]
+        devices = [i["name"] for i in items if not is_bench(i["name"])]
+        by_id = {b["asset_id"]: b for b in benches}
+        for m in self._call(lambda: self.db.get_session_members(sid)):
+            if m["status"] not in ACTIVE_MEMBER:
+                continue
+            for it in self._call(lambda r=m["reservation_id"]: self.db.get_reservation_items(r)):
+                if it["asset_id"] in by_id:
+                    by_id[it["asset_id"]]["state"] = ("mine" if m["user_id"] == user["user_id"]
+                                                      else "taken")
+        mats = [m for m in self.template_materials(session["template_id"]) if m["category"] != "DEVICE"]
+        materials = [(m["name"], m["category"].title(), fmt_qty(m["qty"], m["unit"])) for m in mats]
+        return {"benches": benches, "materials": materials, "devices": devices}
+
+    # ---- GRAD: Bookings tab -----------------------------------------------
+    def create_booking(self, user: dict, purpose: str, template_id: Optional[int],
+                       start: datetime, end: datetime, bench_id: Optional[int],
+                       rows: list[dict]) -> dict:
+        """rows: [{"asset_id", "name", "unit", "qty": text}]"""
+        if not template_id:
+            raise AppError("Please choose an experiment template.", "empty")
+        purpose = purpose.upper()
+        if purpose not in ("RESEARCH", "THESIS"):
+            raise AppError("Purpose must be Research or Thesis.", "empty")
+        if start < datetime.now().astimezone():
+            raise AppError("This time is in the past. Please choose a later time.", "empty")
+        items: dict[int, float] = {}
+        for r in rows:
+            items[r["asset_id"]] = items.get(r["asset_id"], 0) + _number(r["qty"], r.get("unit", "PIECE"))
+        avail = self.availability(items, start, end)
+        short = [r["name"] for r in rows if items[r["asset_id"]] > avail.get(r["asset_id"], 0)]
+        if short:
+            raise AppError("Not enough available at that time: " + ", ".join(dict.fromkeys(short)), "empty")
+        pairs = ([(bench_id, 1)] if bench_id else []) + list(items.items())
+        if not pairs:
+            raise AppError("Add at least one item or choose a lab bench.", "empty")
+        return self._call(lambda: self.db.create_reservation(
+            user["user_id"], template_id, purpose, start, end, pairs))
+
+    def my_bookings(self, user: dict, limit: int = 8) -> list[dict]:
+        rows = self._call(lambda: self.db.get_user_reservations(user["user_id"]))
+        rows = [r for r in rows if r["status"] not in ("CANCELLED", "REJECTED")]
+        now = datetime.now().astimezone()
+        rows.sort(key=lambda r: (r["end_time"] < now, abs((r["start_time"] - now).total_seconds())))
+        out = []
+        for r in rows[:limit]:
+            bench, mats = split_items(self._call(
+                lambda i=r["reservation_id"]: self.db.get_reservation_items(i)))
+            out.append({**r, "bench": bench, "materials": mats})
+        return out
+
+    # ---- INSTRUCTOR: Lab Sessions tab -------------------------------------
+    def create_session(self, user: dict, template_id: Optional[int], start: datetime,
+                       end: datetime, room: str, target_group: str,
+                       class_year: Optional[int], bench_ids: list[int]) -> dict:
+        if not template_id:
+            raise AppError("Please choose an experiment template.", "empty")
+        if not bench_ids:
+            raise AppError("Choose at least one lab bench for the students.", "empty")
+        if start < datetime.now().astimezone():
+            raise AppError("This time is in the past. Please choose a later time.", "empty")
+        devices = [(m["asset_id"], m["qty"]) for m in self.template_materials(template_id)
+                   if m["category"] == "DEVICE" and not is_bench(m["name"])]
+        items = [(b, 1) for b in bench_ids] + devices
+        return self._call(lambda: self.db.create_reservation(
+            user["user_id"], template_id, "COURSE", start, end, items,
+            room=room or None, target_group=(target_group or "").strip() or None,
+            target_class_year=class_year))
+
+    def instructor_sessions(self, user: dict, days_back: int = 0) -> list[dict]:
+        since = (datetime.now().astimezone() - timedelta(days=days_back)).date()
+        rows = self._call(lambda: self.db.get_session_history(
+            from_date=since, instructor_id=user["user_id"]))
+        return sorted([r for r in rows if r["status"] != "CANCELLED"], key=lambda r: r["start_time"])
+
+    # ---- INSTRUCTOR: Approvals tab ----------------------------------------
+    def approvals_overview(self, user: dict) -> list[dict]:
+        pending: dict[int, list[int]] = {}
+        for p in self._call(lambda: self.db.get_pending_approvals(user["user_id"])):
+            pending.setdefault(p["session_id"], []).append(p["reservation_id"])
+        sessions = self.instructor_sessions(user, days_back=14)
+        known = {s["session_id"] for s in sessions}
+        for sid in pending:                      # an older session that still has requests
+            if sid not in known:
+                r = self._call(lambda s=sid: self.db.get_session_history(instructor_id=user["user_id"]))
+                sessions += [x for x in r if x["session_id"] == sid]
+        for s in sessions:
+            s["pending_ids"] = pending.get(s["session_id"], [])
+            s["pending"] = len(s["pending_ids"])
+        now = datetime.now().astimezone()
+        # waiting requests first, upcoming sessions before finished ones
+        sessions.sort(key=lambda s: (s["pending"] == 0, s["end_time"] < now, s["start_time"]))
+        return sessions
+
+    def session_roster(self, session_id: int) -> dict:
+        items = self._call(lambda: self.db.get_reservation_items(session_id))
+        bench_ids = {i["asset_id"] for i in items if is_bench(i["name"])}
+        members = []
+        for m in self._call(lambda: self.db.get_session_members(session_id)):
+            if m["status"] in ("REJECTED", "CANCELLED"):
+                continue
+            its = self._call(lambda r=m["reservation_id"]: self.db.get_reservation_items(r))
+            bench = next((i["name"] for i in its if i["asset_id"] in bench_ids or is_bench(i["name"])), "")
+            members.append({**m, "bench": bench})
+        members.sort(key=lambda m: (m["status"] != "PENDING_APPROVAL", m["bench"] or "~", m["full_name"]))
+        taken = sum(1 for m in members if m["bench"])
+        return {"members": members, "total_benches": len(bench_ids),
+                "free_benches": max(len(bench_ids) - taken, 0)}
+
+    def approve_many(self, user: dict, reservation_ids: list[int]) -> int:
+        done = 0
+        for rid in reservation_ids:
+            self._call(lambda r=rid: self.db.approve_reservation(r, user["user_id"]))
+            done += 1
+        return done
+
+    @staticmethod
+    def attendance_html(session: dict, members: list[dict]) -> str:
+        """Printable attendance list (yoklama) of the approved students."""
+        from html import escape
+        start, end = session["start_time"].astimezone(), session["end_time"].astimezone()
+        rows = [m for m in members if m["status"] != "PENDING_APPROVAL"]
+        rows.sort(key=lambda m: m["full_name"])
+        body = "\n".join(
+            f"<tr><td>{n}</td><td>{escape(m['full_name'])}</td><td>{escape(m['school_no'] or '')}</td>"
+            f"<td>{escape((m['bench'] or '').replace('Lab ', ''))}</td><td class='sig'></td></tr>"
+            for n, m in enumerate(rows, 1)) or "<tr><td colspan=5>No approved students yet.</td></tr>"
+        info = (f"{start:%d/%m/%Y} &middot; {start:%H:%M}–{end:%H:%M} &middot; "
+                f"{escape(session.get('room') or '')} &middot; {escape(session.get('target_group') or '')}")
+        return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Attendance list — {escape(session['experiment'])}</title>
+<style>
+ body{{font-family:Segoe UI,Arial,sans-serif;margin:36px;color:#1f2937}}
+ h1{{font-size:20px;margin:0 0 4px}} p{{margin:0 0 18px;color:#4b5563;font-size:13px}}
+ table{{border-collapse:collapse;width:100%;font-size:13px}}
+ th,td{{border:1px solid #cbd5e1;padding:9px 10px;text-align:left}}
+ th{{background:#eef2ff}} td.sig{{width:34%}}
+ .foot{{margin-top:28px;font-size:12px;color:#6b7280}}
+ @media print{{button{{display:none}}}}
+</style></head><body>
+<button onclick="window.print()" style="float:right;padding:6px 14px">Print / Save as PDF</button>
+<h1>Attendance list — {escape(session['experiment'])}</h1>
+<p>{info}<br>Instructor: {escape(session.get('instructor') or '')} &middot; {len(rows)} students</p>
+<table><tr><th>#</th><th>Student</th><th>Student no</th><th>Bench</th><th>Signature</th></tr>
+{body}
+</table>
+<div class="foot">Smart Lab Asset Management &middot; printed {datetime.now():%d/%m/%Y %H:%M}</div>
+</body></html>"""
 
 
 # =====================================================================

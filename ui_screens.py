@@ -9,9 +9,15 @@ Screens (design v14-final, Form Hub style, green palette):
     2  Sign Up           -> students only (Undergraduate / Graduate)
     3  Reset Password    -> "Generate one for me" or "I'll choose my own"
     4  Help              -> FAQ + quick links
-    5  Main menu (step 4) -> Home page per role (design main-menu/v3), role menu with badges,
-                            Inbox, small pop-ups (join a session, restock, confirm).
-                            Tabs of later steps show a "coming soon" page for now.
+    5  Main menu (step 4) -> Home page per role (design main-menu/v5), role menu with badges,
+                            small pop-ups (restock, confirm).
+    6  Step 7 (design main-menu/v5):
+         Lab Sessions  -> Undergraduate: choose a bench + send a join request
+                          Instructor: create a lab session from an experiment template
+         Bookings      -> Graduate: research / thesis booking, template fills the materials
+         Approvals     -> Instructor: requests per session, Approve all, attendance list
+         Inbox         -> Gmail-style list + reading pane
+       Tabs of later steps show a "coming soon" page for now.
 
 Rules from the report:
     * UI only in this file. No SQL here: every database call goes through database.py.
@@ -28,9 +34,12 @@ Needs:  pip install customtkinter pillow python-dotenv psycopg2-binary
 from __future__ import annotations
 
 import json
+import re
 import sys
+import tempfile
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
@@ -38,8 +47,9 @@ from typing import Callable, Optional
 import customtkinter as ctk
 from PIL import Image, ImageDraw
 
-from models_patterns import (MIN_PASSWORD, ROLE_RULES, AppError, AuthService, HomeService,
-                             fmt_qty, generate_password, is_bench, label_lower)
+from models_patterns import (MIN_PASSWORD, ROLE_RULES, ROOMS, AppError, AuthService, HomeService,
+                             ReservationService, fmt_qty, generate_password, is_bench, label_lower,
+                             parse_period)
 
 
 # =====================================================================
@@ -312,6 +322,15 @@ def icon(name: str, color: str = TEXT, size: int = 20) -> ctk.CTkImage:
         R((18, 8, 78, 88), 8); L((32, 28), (64, 28)); L((32, 44), (64, 44)); L((32, 66), (42, 74), (62, 56))
     elif name == "checkout":
         L((60, 48), (10, 48)); L((26, 32), (10, 48), (26, 64)); L((48, 12), (84, 12), (84, 84), (48, 84))
+    elif name == "clock":
+        C((6, 6, 90, 90)); L((48, 24), (48, 50), (66, 62))
+    elif name == "pin":
+        A((18, 6, 78, 66), 150, 390); L((22, 52), (48, 90), (74, 52)); C((36, 24, 60, 48))
+    elif name == "print":
+        R((24, 8, 72, 34), 4); R((8, 34, 88, 70), 8); R((24, 56, 72, 90), 4)
+    elif name == "trash":
+        L((10, 22), (86, 22)); L((36, 22), (36, 10), (60, 10), (60, 22))
+        L((20, 22), (26, 88), (70, 88), (76, 22)); L((40, 38), (40, 72)); L((56, 38), (56, 72))
     elif name in ("star", "star_o"):
         pts = [(48, 8), (59, 34), (88, 37), (66, 56), (73, 85), (48, 70), (23, 85), (30, 56),
                (8, 37), (37, 34)]
@@ -1188,8 +1207,6 @@ MENU_TABS = {role: [label.replace("\n", " ") for _, label, _ in tabs] for role, 
 
 # Tabs that other steps / members will build. Until then they show a short "coming soon" page.
 TAB_INFO: dict[str, tuple[str, str]] = {
-    "sessions": ("Lab Sessions", "Lab session list and the reservation form come in step 7 (Member 2)."),
-    "bookings": ("Bookings", "The booking form with template auto-fill comes in step 7 (Member 2)."),
     "templates": ("Experiment Templates", "Experiment templates come in step 6 (Member 1). "
                                           "Students can only view them; instructors and the "
                                           "lab admin can add and edit them."),
@@ -1198,8 +1215,6 @@ TAB_INFO: dict[str, tuple[str, str]] = {
                                    "Only the lab admin sees this tab."),
     "checkin": ("QR Check-In", "QR Check-In and Check-Out come in steps 8–10 (Member 3)."),
     "checkout": ("Check-Out", "The combined Check-Out form comes in step 10 (Member 3)."),
-    "approvals": ("Approvals", "The full approval list comes in step 7 (Member 2). "
-                               "You can already approve requests on the Home page."),
     "feedback": ("Feedback & Petitions", "The petition / complaint form comes in step 11 (Member 2)."),
     "petitions": ("Petitions", "Resolving petitions comes in step 11 (Member 2)."),
     "alerts": ("Stock Alerts", "The alert panel comes with the Observer step (Member 1 + Member 3)."),
@@ -1216,13 +1231,15 @@ ASSET_STATUS = {"ACTIVE": ("Active", MOSS), "MAINTENANCE": ("Maintenance", AMBER
 ASSET_KIND = {"GLASSWARE": ("Glassware", SKY, "erlen"), "CHEMICAL": ("Chemicals", PINK, "bottle"),
               "DEVICE": ("Devices", AMBER, "device"), "BENCH": ("Lab Benches", MOSS, "bench")}
 
-CARD_W = 150            # width of the small cards in the top row (New + recents)
-THUMB_H = 172           # height of their white picture
-GRID_W = 190            # bigger cards in the lower grid (easier to read, design v4)
-GRID_H = 214
-GRID_LIMIT = 12         # cards shown at first in the lower grid ("Show all" builds the rest)
+# Card sizes on Home (design main-menu/v5). The page fits in a ~1280x680 window:
+# no card is cut off on the right and nothing runs off the bottom.
+CARD_SIZES = {"small": (200, 200),      # recents row (Undergraduate, Instructor)
+              "grid": (206, 214),       # lower grid: one row only
+              "tall": (206, 280)}       # recents row when there is no grid (Graduate, Lab Admin)
+NEW_CARD_W = {"small": 216, "tall": 224}
+GRID_W, GRID_H = CARD_SIZES["grid"]
+CARD_GAP = 14
 FAV_FILE = Path.home() / ".smartlab_favourites.json"
-
 
 # ---- small helpers (no GUI, easy to test) ----------------------------
 def asset_kind(asset: dict) -> str:
@@ -1308,27 +1325,30 @@ def small_button(parent, text: str, command: Callable, outline: bool = False,
 
 class HomeCard(ctk.CTkFrame):
     """Form Hub card: white picture (thumb) + bold title + gray subtitle.
-    big=True -> the larger grid card (bigger text). star=(is_favourite, on_click) puts a
-    favourite star in the bottom-right corner. Fill self.thumb, then call .finish(tag, buttons)."""
+    size = 'small' | 'grid' | 'tall' (CARD_SIZES). star=(is_favourite, on_click) puts a
+    favourite star in the bottom-right corner. on_click -> the whole picture is clickable.
+    Fill self.thumb, then call .finish(tag, buttons)."""
 
-    def __init__(self, parent, title: str, subtitle: str, big: bool = False,
-                 star: Optional[tuple[bool, Callable]] = None):
-        width, height = (GRID_W, GRID_H) if big else (CARD_W, THUMB_H)
+    def __init__(self, parent, title: str, subtitle: str, size: str = "small",
+                 star: Optional[tuple[bool, Callable]] = None, on_click: Optional[Callable] = None):
+        width, height = CARD_SIZES[size]
         super().__init__(parent, fg_color="transparent", width=width)
-        self.w, self.big, self.star = width, big, star
-        self.fs = 2 if big else 0              # extra font size inside the picture
+        self.w, self.h, self.size, self.star, self.on_click = width, height, size, star, on_click
+        self.big = True
+        self.fs = 2                                # extra font size inside the picture
+        self.chars = width // 9                    # ~22 characters fit in one line
         self.thumb = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=10, border_width=2,
                                   border_color=BORDER, width=width, height=height)
         self.thumb.pack()
         self.thumb.pack_propagate(False)
         self.body = ctk.CTkFrame(self.thumb, fg_color="transparent")
-        self.body.pack(fill="x", padx=10, pady=(9, 0))
+        self.body.pack(fill="x", padx=11, pady=(10, 0))
         top = ctk.CTkFrame(self, fg_color="transparent", width=width, height=22)
         top.pack(pady=(7, 0))
         top.pack_propagate(False)
-        ctk.CTkLabel(top, text=short(title, 22 if big else 18), font=font(14 if big else 13, bold=True),
+        ctk.CTkLabel(top, text=short(title, self.chars), font=font(14, bold=True),
                      text_color=TEXT, height=20).pack(side="left")
-        ctk.CTkLabel(self, text=short(subtitle, 28 if big else 26), font=font(13 if big else 12),
+        ctk.CTkLabel(self, text=short(subtitle, self.chars + 6), font=font(13),
                      text_color=MUTED, height=18, width=width, anchor="w").pack()
         for w in (self, self.thumb):
             w.bind("<Enter>", lambda _e: self.thumb.configure(border_color=MOSS), add="+")
@@ -1355,56 +1375,63 @@ class HomeCard(ctk.CTkFrame):
     def line(self, text: str, size: int = 10, bold: bool = False, color: str = TEXT) -> None:
         size += self.fs
         ctk.CTkLabel(self.body, text=text, font=font(size, bold=bold), text_color=color,
-                     height=14 if size <= 10 else (18 if size <= 13 else 22), anchor="w").pack(fill="x")
+                     height=14 if size <= 10 else (18 if size <= 13 else 24), anchor="w").pack(fill="x")
 
     def block(self, height: int = 12) -> None:
-        ctk.CTkFrame(self.body, fg_color=FIELD, height=height, corner_radius=3).pack(fill="x", pady=(5, 4))
+        ctk.CTkFrame(self.body, fg_color=FIELD, height=height, corner_radius=3).pack(fill="x", pady=(6, 5))
 
     def materials(self, rows: list[tuple[str, str]], limit: int = 3) -> None:
-        f, h = font(9 + self.fs), 14 + self.fs * 2
+        f, h = font(10 + self.fs), 19
+        if len(rows) == limit + 1:             # "+1 more" would take the same room as the row
+            limit += 1
         for name, qty in rows[:limit]:
             r = ctk.CTkFrame(self.body, fg_color="transparent", height=h + 1)
             r.pack(fill="x")
-            ctk.CTkLabel(r, text=short(name, 22 if self.big else 18), font=f, text_color=MUTED, height=h).pack(side="left")
-            ctk.CTkLabel(r, text=qty, font=f, text_color=MUTED, height=h).pack(side="right")
+            ctk.CTkLabel(r, text=short(name, self.chars - len(qty) // 2), font=f, text_color=TEXT,
+                         height=h).pack(side="left")
+            ctk.CTkLabel(r, text=qty, font=f, text_color=TEXT, height=h).pack(side="right")
             ctk.CTkFrame(self.body, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
         if len(rows) > limit:
             ctk.CTkLabel(self.body, text=f"+{len(rows) - limit} more", font=f, text_color=MUTED,
-                         height=13, anchor="w").pack(fill="x")
+                         height=h, anchor="w").pack(fill="x")
 
     def benches(self, taken: int, total: int) -> None:
         if not total:
             return
-        self.line(f"Lab benches · {taken}/{total} taken", 9, color=MUTED)
+        self.line(f"Lab benches · {taken}/{total} taken", 10, color=MUTED)
         strip = ctk.CTkFrame(self.body, fg_color="transparent")
-        strip.pack(fill="x", pady=(2, 4))
+        strip.pack(fill="x", pady=(3, 6))
         gap = 3
-        w = max(6, (self.w - 24 - gap * (total - 1)) // total)
+        w = max(6, (self.w - 26 - gap * (total - 1)) // total)
         for k in range(total):
-            ctk.CTkFrame(strip, fg_color=SKY if k < taken else FIELD, width=w, height=10 if self.big else 8,
+            ctk.CTkFrame(strip, fg_color=SKY if k < taken else FIELD, width=w, height=9,
                          corner_radius=2).pack(side="left", padx=(0, gap))
 
     def finish(self, tag: Optional[tuple] = None, buttons: Optional[list] = None) -> None:
         """tag=('Approved', MOSS) bottom-left;  buttons=[(text, command, outline), ...] above it."""
+        if self.on_click:
+            self.thumb.configure(cursor="hand2")
+            bind_all(self.body, "<Button-1>", lambda _e: self.on_click())
+            self.thumb.bind("<Button-1>", lambda _e: self.on_click(), add="+")
         if tag:
-            tag_chip(self.thumb, tag[0], tag[1], small=not self.big).place(x=8, rely=1.0, y=-8, anchor="sw")
+            chip = tag_chip(self.thumb, tag[0], tag[1])
+            chip.place(x=8, rely=1.0, y=-8, anchor="sw")
+            if self.on_click:
+                bind_all(chip, "<Button-1>", lambda _e: self.on_click())
         if self.star:
-            self.star_btn = ctk.CTkButton(self.thumb, text="", width=30, height=30, corner_radius=15, border_spacing=0,
-                                          hover_color="#FFF6D6", command=self._star_click)
+            self.star_btn = ctk.CTkButton(self.thumb, text="", width=30, height=30, corner_radius=15,
+                                          border_spacing=0, hover_color="#FFF6D6", command=self._star_click)
             self._paint_star(self.star[0])
             self.star_btn.place(relx=1.0, rely=1.0, x=-7, y=-6, anchor="se")
         if buttons:
-            row = ctk.CTkFrame(self.thumb, fg_color="transparent", width=self.w - 20, height=28 if self.big else 26)
-            row.place(x=10, rely=1.0, y=-44 if self.big else -38, anchor="sw")
+            row = ctk.CTkFrame(self.thumb, fg_color="transparent", width=self.w - 22, height=28)
+            row.place(x=11, rely=1.0, y=-44, anchor="sw")
             row.pack_propagate(False)
-            bw = (self.w - 20 - 5 * (len(buttons) - 1)) // len(buttons)
+            bw = (self.w - 22 - 6 * (len(buttons) - 1)) // len(buttons)
             for i, (text, command, outline) in enumerate(buttons):
                 b = small_button(row, text, command, outline, width=bw)
-                if self.big:
-                    b.configure(height=28, font=font(12, bold=True))
-                if len(buttons) > 1:
-                    b.configure(font=font(10, bold=True), corner_radius=8)
-                b.pack(side="left", padx=(0 if i == 0 else 5, 0))
+                b.configure(height=28, font=font(12, bold=True), corner_radius=14)
+                b.pack(side="left", padx=(0 if i == 0 else 6, 0))
 
 
 class FilterBar(ctk.CTkFrame):
@@ -1483,42 +1510,63 @@ class FilterBar(ctk.CTkFrame):
 
 
 class CardGrid(ctk.CTkFrame):
-    """Cards that wrap to the next row when the window is narrow. show(keep) filters them.
-    Speed: a card is only built the first time it must be shown, and only the first
-    `limit` matches are shown until the user presses "Show all"."""
+    """Cards in ONE row (v5: the Home page must not run off the bottom of the window).
+    The number of cards = how many fit in the width; it changes when the window is resized.
+    show(keep) filters them; on_count(shown, total) lets the page update its "See all" link."""
 
-    def __init__(self, parent, make_card: Callable, items: list[dict], limit: int = GRID_LIMIT,
-                 gap: int = 16):
-        super().__init__(parent, fg_color="transparent")
-        self.gap, self.limit, self.make_card = gap, limit, make_card
+    def __init__(self, parent, make_card: Callable, items: list[dict], gap: int = CARD_GAP,
+                 on_count: Optional[Callable[[int, int], None]] = None):
+        super().__init__(parent, fg_color="transparent", height=GRID_H + 50)
+        self.gap, self.make_card, self.on_count = gap, make_card, on_count
         self.items = items
         self.built: dict[int, ctk.CTkFrame] = {}          # index in items -> card
-        self.visible: list[ctk.CTkFrame] = []
+        self.keep: Callable[[dict], bool] = lambda _i: True
         self.cols = 0
         self.bind("<Configure>", lambda e: self._relayout(e.width))
 
-    def show(self, keep: Callable[[dict], bool], show_all: bool = False) -> tuple[int, int]:
+    def show(self, keep: Callable[[dict], bool]) -> tuple[int, int]:
         """Returns (shown, total matches)."""
-        matches = [i for i, item in enumerate(self.items) if keep(item)]
-        wanted = matches if show_all else matches[:self.limit]
-        for i in wanted:
-            if i not in self.built:
-                self.built[i] = self.make_card(self, self.items[i])
-        self.visible = [self.built[i] for i in wanted]
-        self._relayout(self.winfo_width(), force=True)
-        return len(wanted), len(matches)
+        self.keep = keep
+        return self._relayout(self.winfo_width(), force=True)
 
-    def _relayout(self, width: int, force: bool = False) -> None:
-        width = int(width / self._get_widget_scaling())     # Windows ekran ölçeği (ör. %125)
+    def _relayout(self, width: int, force: bool = False):
+        width = int(width / self._get_widget_scaling())     # Windows display scale (e.g. 125 %)
         cols = max(1, (max(width, GRID_W) + self.gap) // (GRID_W + self.gap))
         if cols == self.cols and not force:
-            return
+            return None
         self.cols = cols
+        matches = [i for i, item in enumerate(self.items) if self.keep(item)]
         for card in self.built.values():
             card.grid_forget()
-        for i, card in enumerate(self.visible):
-            card.grid(row=i // cols, column=i % cols, sticky="nw",
-                      padx=(0, self.gap), pady=(0, 16))
+        for col, i in enumerate(matches[:cols]):
+            if i not in self.built:
+                self.built[i] = self.make_card(self, self.items[i])
+            self.built[i].grid(row=0, column=col, sticky="nw", padx=(0, self.gap))
+        counts = (min(cols, len(matches)), len(matches))
+        if self.on_count:
+            self.on_count(*counts)
+        return counts
+
+
+def fit_row(row: ctk.CTkFrame, cards: list, card_w: int, gap: int = CARD_GAP,
+            on_count: Optional[Callable[[int], None]] = None) -> None:
+    """Pack only as many cards as fit in the row's width (no card is cut off on the right)."""
+    state = {"n": -1}
+
+    def relayout(width: int) -> None:
+        width = int(width / row._get_widget_scaling())
+        n = max(1, (width + gap) // (card_w + gap))
+        if n == state["n"]:
+            return
+        state["n"] = n
+        for c in cards:
+            c.pack_forget()
+        for c in cards[:n]:
+            c.pack(side="left", padx=(0, gap), anchor="n")
+        if on_count:
+            on_count(min(n, len(cards)))
+    row.bind("<Configure>", lambda e: relayout(e.width), add="+")
+    relayout(max(row.winfo_width(), 1000))
 
 
 # =====================================================================
@@ -1546,12 +1594,13 @@ class MenuPage(Page):
                      text_color=TEXT).pack(side="right")
         self.notice = MessageBox(self)
 
-    def section(self, parent, title: str, more: Optional[tuple] = None) -> None:
+    def section(self, parent, title: str, more: Optional[tuple] = None) -> ctk.CTkFrame:
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", pady=(4, 8))
+        row.pack(fill="x", pady=(2, 6))
         ctk.CTkLabel(row, text=title, font=font(15, bold=True), text_color=TEXT, height=22).pack(side="left")
         if more:
             link(row, more[0], more[1], size=12).pack(side="left", padx=12)
+        return row
 
     def toast(self, message: str, kind: str = "success") -> None:
         self.notice.show(message, kind, after=self.winfo_children()[0])
@@ -1561,7 +1610,8 @@ class MenuPage(Page):
 
 
 class HomePage(MenuPage):
-    """Home page: New card + recents row + search / chips / card grid. Content depends on the role."""
+    """Home page: New card + recents row (+ one row of session cards for Undergraduate /
+    Instructor). Design main-menu/v5: bigger cards, everything fits in the window."""
 
     def build(self, message: Optional[tuple] = None, **_):
         self.header("Home")
@@ -1589,37 +1639,54 @@ class HomePage(MenuPage):
         self.app.menu_rail.set_badges(data["badges"])
         role = self.user["role"]
         cfg = self._config(role)
+        size = cfg["size"]
+        card_w, card_h = CARD_SIZES[size]
 
+        # ---- top row: New card + recents ------------------------------------
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.pack(fill="x")
         new_col = ctk.CTkFrame(top, fg_color="transparent")
-        new_col.pack(side="left", anchor="n", padx=(0, 18))
+        new_col.pack(side="left", anchor="n", padx=(0, 20))
         self.section(new_col, "New")
-        self._new_card(new_col, cfg["new"], cfg["new_tab"])
+        self._new_card(new_col, cfg["new"], cfg["new_tab"], NEW_CARD_W[size], card_h)
 
         rec_col = ctk.CTkFrame(top, fg_color="transparent")
         rec_col.pack(side="left", anchor="n", fill="x", expand=True)
-        more = None
-        if data["recents_total"] > len(data["recents"]):
-            more = (f"See all ({data['recents_total']})", lambda: self.go(cfg["recents_tab"]))
-        self.section(rec_col, cfg["recents_title"], more)
+        head = self.section(rec_col, cfg["recents_title"])
+        more = link(head, "", lambda: self.go(cfg["recents_tab"]), size=13, underline=False)
+        total = data["recents_total"]
+
+        def recents_count(shown: int) -> None:
+            if total > shown:
+                more.configure(text=f"See all ({total}) ›")
+                more.pack(side="left", padx=12)
+            else:
+                more.pack_forget()
         row = ctk.CTkFrame(rec_col, fg_color="transparent")
-        row.pack(anchor="w")
+        row.pack(fill="x", anchor="w")
         if not data["recents"]:
             box = ctk.CTkFrame(row, fg_color=WHITE, corner_radius=10, border_width=2, border_color=BORDER,
-                               width=CARD_W * 2 + 14, height=THUMB_H)
-            box.pack(side="left")
+                               width=card_w * 2 + CARD_GAP, height=card_h)
+            box.pack(side="left", anchor="n")
             box.pack_propagate(False)
-            ctk.CTkLabel(box, text=cfg["recents_empty"], font=font(12), text_color=MUTED,
-                         wraplength=CARD_W * 2 - 20).place(relx=0.5, rely=0.5, anchor="center")
-        for item in data["recents"]:
-            cfg["recent_card"](row, item).pack(side="left", padx=(0, 12), anchor="n")
+            ctk.CTkLabel(box, text=cfg["recents_empty"], font=font(13), text_color=MUTED,
+                         wraplength=card_w * 2 - 30).place(relx=0.5, rely=0.5, anchor="center")
+            recents_count(0)
+        else:
+            cards = [cfg["recent_card"](row, item) for item in data["recents"]]
+            fit_row(row, cards, card_w, on_count=recents_count)
 
-        ctk.CTkFrame(self, fg_color="transparent", height=10).pack()
-        self.section(self, cfg["grid_title"])
-        search = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=18, border_width=1, border_color=BORDER,
-                              width=420, height=36)
-        search.pack(anchor="w")
+        # ---- lower row: search + chips + ONE row of cards (Undergraduate / Instructor) ----
+        if not cfg.get("grid_card"):
+            return
+        self.grid_head = ctk.CTkFrame(self, fg_color="transparent")
+        self.grid_head.pack(fill="x", pady=(4, 8))
+        ctk.CTkLabel(self.grid_head, text=cfg["grid_title"], font=font(15, bold=True), text_color=TEXT,
+                     height=22).pack(side="left")
+        self.grid_more = link(self.grid_head, "", lambda: self.go(cfg["grid_tab"]), size=13, underline=False)
+        search = ctk.CTkFrame(self.grid_head, fg_color=WHITE, corner_radius=18, border_width=1,
+                              border_color=BORDER, width=250, height=36)
+        search.pack(side="left", padx=(16, 14))
         search.pack_propagate(False)
         ctk.CTkLabel(search, text="", image=icon("search", MUTED, 15)).pack(side="left", padx=(14, 4))
         self.search = ctk.CTkEntry(search, placeholder_text=cfg["search_hint"], border_width=0,
@@ -1630,15 +1697,56 @@ class HomePage(MenuPage):
         self._after_id = None
 
         self.chip_key = "all"
-        self.filters = FilterBar(self, cfg["chips"], self._chip_changed)
-        self.filters.pack(anchor="w", pady=(10, 12))
-        self.grid_cards = CardGrid(self, cfg["grid_card"], data["grid"])
+        self.filters = FilterBar(self.grid_head, cfg["chips"], self._chip_changed)
+        self.filters.pack(side="left")
+        self.filter_row = ctk.CTkFrame(self, fg_color="transparent")   # used when the window is narrow
+        self.grid_head.bind("<Configure>", lambda e: self._fit_head(e.width), add="+")
+        self._head_wrapped = False
+        self.after(300, lambda: self.winfo_exists() and self._fit_head(self.grid_head.winfo_width()))
+
+        self.grid_cards = CardGrid(self, cfg["grid_card"], data["grid"], on_count=self._grid_count)
         self.grid_cards.pack(fill="x")
-        self.show_all = False
-        self.more = link(self, "Show all", self._show_all, size=13)
         self.empty = ctk.CTkLabel(self, text=cfg["grid_empty"], font=font(13), text_color=MUTED)
         self.matchers = cfg["match"]
         self._apply_filter()
+
+    def _fit_head(self, width: int) -> None:
+        """Search + chips sit next to the title. If the window is too narrow, the chips move
+        to their own line instead of being cut off."""
+        if width < 300:                 # not laid out yet: look again a bit later
+            self.after(150, lambda: self.winfo_exists() and self._fit_head(self.grid_head.winfo_width()))
+            return
+        heads = [w for w in self.grid_head.winfo_children() if w.winfo_manager() and w is not self.filters]
+        need = sum(w.winfo_reqwidth() for w in heads) + self.filters.winfo_reqwidth() + 34
+        if not self._head_wrapped and need > width:
+            self._head_wrapped = True
+            self.filters = self._move_filters(self.filter_row)
+            self.filter_row.pack(fill="x", pady=(0, 8), after=self.grid_head)
+        elif self._head_wrapped and need <= width:
+            self._head_wrapped = False
+            self.filter_row.pack_forget()
+            self.filters = self._move_filters(self.grid_head)
+
+    def _move_filters(self, parent) -> FilterBar:
+        old = self.filters
+        bar = FilterBar(parent, old.specs, self._chip_changed)
+        bar.hidden, bar.active = set(old.hidden), old.active
+        bar._paint()
+        bar.pack(side="left")
+        if old.winfo_exists():
+            old.destroy()
+        return bar
+
+    def _grid_count(self, shown: int, total: int) -> None:
+        if total > shown:
+            self.grid_more.configure(text=f"See all ({total}) ›")
+            self.grid_more.pack(side="left", padx=(10, 0), after=self.grid_head.winfo_children()[0])
+        else:
+            self.grid_more.pack_forget()
+        if shown:
+            self.empty.pack_forget()
+        else:
+            self.empty.pack(anchor="w", pady=10)
 
     # ---- search + chips ------------------------------------------------------
     def _schedule_filter(self) -> None:
@@ -1665,21 +1773,7 @@ class HomePage(MenuPage):
                 return match["fav_key"](item) in self.favs
             return match[self.chip_key](item)
 
-        shown, total = self.grid_cards.show(keep, self.show_all)
-        if shown:
-            self.empty.pack_forget()
-        else:
-            self.empty.pack(anchor="w", pady=10)
-        if shown < total:
-            self.more.configure(text=f"Show all ({total})")
-            self.more.pack(anchor="w", pady=(0, 10))
-        else:
-            self.more.pack_forget()
-
-    def _show_all(self) -> None:
-        self.show_all = True
-        self.more.configure(text="Loading…")
-        self.after(10, self._apply_filter)
+        self.grid_cards.show(keep)
 
     def _star(self, key: str) -> tuple[bool, Callable]:
         """(is favourite now, click handler) for the star in a card's bottom-right corner."""
@@ -1692,41 +1786,29 @@ class HomePage(MenuPage):
         return key in self.favs, toggle
 
     # ---- the New card -----------------------------------------------------
-    def _new_card(self, parent, text: str, tab: str) -> None:
+    def _new_card(self, parent, text: str, tab: str, width: int, height: int) -> None:
         card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=10, border_width=2, border_color=BORDER,
-                            width=CARD_W + 26, height=THUMB_H, cursor="hand2")
+                            width=width, height=height, cursor="hand2")
         card.pack(anchor="w")
         card.pack_propagate(False)
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.place(relx=0.5, rely=0.46, anchor="center")
-        ctk.CTkLabel(inner, text="", image=icon("plus_circle", TEXT, 40)).pack()
-        ctk.CTkLabel(inner, text=text, font=font(13), text_color=MUTED).pack(pady=(6, 0))
-        tag_chip(inner, "New", PINK, small=True).pack(pady=(6, 0))
+        ctk.CTkLabel(inner, text="", image=icon("plus_circle", TEXT, 44)).pack()
+        ctk.CTkLabel(inner, text=text, font=font(14), text_color=MUTED).pack(pady=(8, 0))
+        tag_chip(inner, "New", PINK).pack(pady=(6, 0))
         bind_all(card, "<Button-1>", lambda _e: self.go(tab))
         bind_all(card, "<Enter>", lambda _e: card.configure(border_color=MOSS))
         bind_all(card, "<Leave>", lambda _e: card.configure(border_color=BORDER))
 
     # ---- per-role settings ---------------------------------------------------
     def _config(self, role: str) -> dict:
-        asset_match = {
-            "text": lambda a: f"{a['name']} {a.get('brand') or ''} {a['serial_no']}",
-            "fav_key": lambda a: f"asset:{a['asset_id']}",
-            "GLASSWARE": lambda a: asset_kind(a) == "GLASSWARE",
-            "CHEMICAL": lambda a: asset_kind(a) == "CHEMICAL",
-            "DEVICE": lambda a: asset_kind(a) == "DEVICE",
-            "BENCH": lambda a: asset_kind(a) == "BENCH",
-            "MAINTENANCE": lambda a: a["status"] == "MAINTENANCE",
-            "FAULTY": lambda a: a["status"] == "FAULTY",
-        }
-        asset_chips = [("fav", "My Favourites", None), ("GLASSWARE", "Glassware", SKY),
-                       ("CHEMICAL", "Chemicals", PINK), ("DEVICE", "Devices", AMBER)]
         if role == "UNDERGRAD":
             week_end = datetime.now().astimezone().date() + timedelta(days=7 - datetime.now().weekday())
             return dict(
-                new="Join a Lab Session", new_tab="sessions", recents_title="My reservations",
+                size="small", new="Join a Lab Session", new_tab="sessions", recents_title="My reservations",
                 recents_tab="sessions", recents_empty="No reservations yet. Join a lab session below.",
                 recent_card=self._reservation_card,
-                grid_title="Open lab sessions", search_hint="Search sessions by experiment or instructor",
+                grid_title="Open lab sessions", grid_tab="sessions", search_hint="Search experiment or instructor",
                 grid_card=self._session_card, grid_empty="No lab sessions match. Try another filter.",
                 chips=[("fav", "My Favourites", None), ("week", "This week", SKY),
                        ("free", "Benches free", MOSS), ("joined", "Joined", PINK)],
@@ -1736,74 +1818,78 @@ class HomePage(MenuPage):
                        "free": lambda s: s["can_join"],
                        "joined": lambda s: s["my_status"] is not None})
         if role == "GRAD":
+            # v5: no inventory grid on Home (Member 1's Inventory tab shows the cards)
             return dict(
-                new="New Booking", new_tab="bookings", recents_title="My bookings", recents_tab="bookings",
-                recents_empty="No bookings yet. Pick a device below and press Book.",
-                recent_card=self._reservation_card,
-                grid_title="Inventory", search_hint="Search devices, glassware, chemicals and benches",
-                grid_card=self._asset_card, grid_empty="Nothing matches. Try another filter.",
-                chips=asset_chips + [("BENCH", "Lab Benches", MOSS)], match=asset_match)
+                size="tall", new="New Booking", new_tab="bookings", recents_title="My bookings",
+                recents_tab="bookings", recents_empty="No bookings yet. Press New Booking to book a bench.",
+                recent_card=self._reservation_card)
         if role == "INSTRUCTOR":
             now = datetime.now().astimezone()
             return dict(
-                new="Create Lab Session", new_tab="sessions", recents_title="Waiting for your approval",
+                size="small", new="Create Lab Session", new_tab="sessions",
+                recents_title="Waiting for your approval",
                 recents_tab="approvals", recents_empty="No requests are waiting for you.",
                 recent_card=self._approval_card,
-                grid_title="My lab sessions", search_hint="Search my sessions by experiment or room",
+                grid_title="My lab sessions", grid_tab="sessions", search_hint="Search experiment or room",
                 grid_card=self._my_session_card, grid_empty="No lab sessions match. Try another filter.",
                 chips=[("fav", "My Favourites", None), ("upcoming", "Upcoming", SKY),
-                       ("progress", "In progress", PINK), ("checkout", "Needs Check-Out", CORAL),
-                       ("done", "Completed", MUTED)],
+                       ("progress", "In progress", PINK), ("checkout", "Needs Check-Out", CORAL)],
                 match={"text": lambda s: f"{s['experiment']} {s.get('room') or ''} {s.get('target_group') or ''}",
                        "fav_key": lambda s: f"template:{s['template_id']}",
                        "upcoming": lambda s: s["status"] == "APPROVED",
                        "progress": lambda s: s["status"] == "CHECKED_IN",
                        "checkout": lambda s: s["status"] == "CHECKED_IN" and (
-                           s["reported"] > 0 or s["end_time"] <= now),
-                       "done": lambda s: s["status"] == "COMPLETED"})
+                           s["reported"] > 0 or s["end_time"] <= now)})
+        # LAB_ADMIN — v5: no inventory grid on Home (it is in the Inventory tab)
         return dict(
-            new="Add New Asset", new_tab="assets", recents_title="Stock & breakage alerts",
+            size="tall", new="Add New Asset", new_tab="assets", recents_title="Stock & breakage alerts",
             recents_tab="alerts", recents_empty="No alerts. Every stock level is fine.",
-            recent_card=self._alert_card,
-            grid_title="Inventory", search_hint="Search inventory by name, serial or QR",
-            grid_card=self._asset_card, grid_empty="Nothing matches. Try another filter.",
-            chips=asset_chips + [("MAINTENANCE", "Maintenance", AMBER), ("FAULTY", "Faulty", CORAL)],
-            match=asset_match)
+            recent_card=self._alert_card)
 
     # ---- recents cards --------------------------------------------------------
     def _reservation_card(self, parent, r: dict) -> HomeCard:
-        sub = fmt_when(r["start_time"]) + (f" · {r['bench'].replace('Lab ', '')}" if r["bench"] else "")
-        card = HomeCard(parent, r["template"], sub)
-        card.line(short(r["template"], 22), 10, bold=True)
-        purpose = "Lab session" if r["session_id"] else r["purpose"].title() + " work"
-        card.line(short(f"{r['bench'] or purpose} · {local(r['start_time']):%H:%M}", 26), 9, color=MUTED)
+        tall = self.user["role"] == "GRAD"
+        when = fmt_when(r["start_time"], r["end_time"] if tall else None)
+        sub = when + (f" · {r['bench'].replace('Lab ', '')}" if r["bench"] and not tall else "")
+        card = HomeCard(parent, r["template"], sub, size="tall" if tall else "small")
+        card.line(short(r["template"], card.chars), 10, bold=True)
+        if r["session_id"]:
+            what = r["bench"] or "Lab session"
+        else:
+            what = r["purpose"].title() + (" work" if not r["bench"] else "")
+            what += f" · {r['bench'].replace('Lab ', '')}" if r["bench"] else ""
+        card.line(short(f"{what} · {local(r['start_time']):%H:%M}", card.chars + 4), 10, color=MUTED)
         card.block()
-        card.materials(r["materials"], 2 if r["status"] in ("APPROVED", "CHECKED_IN") else 4)
         buttons = None
         if r["status"] == "APPROVED":
             buttons = [("Check in", lambda: self.go("checkin", reservation=r), False)]
         elif r["status"] == "CHECKED_IN":
             buttons = [("Check out", lambda: self.go("checkin", reservation=r), False)]
+        if tall:
+            limit = 4 if buttons else 6
+        else:
+            limit = 2 if buttons else 3
+        card.materials(r["materials"], limit)
         card.finish(RES_STATUS.get(r["status"], (r["status"], MUTED)), buttons)
         return card
 
     def _approval_card(self, parent, p: dict) -> HomeCard:
-        bench = (p.get("bench_devices") or "").replace("Lab ", "")
-        card = HomeCard(parent, p["student"], f"{fmt_day(p['start_time'])} · {bench}".strip(" ·"))
+        bench = (p.get("bench_devices") or "").split(",")[0].replace("Lab ", "")
+        card = HomeCard(parent, p["student"], f"{fmt_day(p['start_time'])} · {bench}".strip(" ·"),
+                        on_click=lambda: self.go("approvals", session_id=p["session_id"]))
         who = ctk.CTkFrame(card.body, fg_color="transparent")
         who.pack(fill="x")
-        av = ctk.CTkFrame(who, fg_color=tint(SKY, 0.3, WHITE), corner_radius=11, width=22, height=22)
+        av = ctk.CTkFrame(who, fg_color=tint(SKY, 0.3, WHITE), corner_radius=14, width=28, height=28)
         av.pack(side="left")
         av.pack_propagate(False)
-        ctk.CTkLabel(av, text=initials(p["student"]), font=font(8, bold=True), text_color="#1F6E96").place(
+        ctk.CTkLabel(av, text=initials(p["student"]), font=font(10, bold=True), text_color="#1F6E96").place(
             relx=0.5, rely=0.5, anchor="center")
         names = ctk.CTkFrame(who, fg_color="transparent")
-        names.pack(side="left", padx=5)
-        ctk.CTkLabel(names, text=short(p["student"], 16), font=font(9, bold=True), text_color=TEXT,
-                     height=12).pack(anchor="w")
-        ctk.CTkLabel(names, text=p["school_no"], font=font(8), text_color=MUTED, height=11).pack(anchor="w")
-        card.line(short(f"{p['template']} · {bench}", 26), 9, color=MUTED)
-        card.block(8)
+        names.pack(side="left", padx=6)
+        ctk.CTkLabel(names, text=short(p["student"], 17), font=font(12, bold=True), text_color=TEXT,
+                     height=16).pack(anchor="w")
+        ctk.CTkLabel(names, text=p["school_no"], font=font(11), text_color=MUTED, height=14).pack(anchor="w")
+        card.line(short(f"{p['template']} · {bench}", card.chars + 2), 9, color=MUTED)
         card.materials(p.get("materials", []), 2)
         card.finish(("Pending approval", AMBER),
                     [("Reject", lambda: self._decide(p, False), True),
@@ -1818,38 +1904,44 @@ class HomePage(MenuPage):
             color, label, big = CORAL, "Restock", f"{fmt_qty(a.get('current_stock'))} {unit}"
             small, pct = f"critical: {fmt_qty(a.get('critical_threshold'))} {unit}", \
                 float(a.get("current_stock") or 0) / max(float(a.get("critical_threshold") or 1) * 2, 1)
-            sub, button = f"{big} left", ("Restock", lambda: self._restock(a), False)
+            sub, button, why = f"{big} left", ("Restock", lambda: self._restock(a), False), "Low stock"
         elif kind == "BREAKAGE":
             color, label, big = AMBER, "Breakage", f"{a.get('breakage_count', 0)} broken"
             small = f"limit: {a.get('breakage_threshold', 0)} broken"
             pct = (a.get("breakage_count") or 0) / max(a.get("breakage_threshold") or 1, 1)
-            sub, button = big, ("Inventory", lambda: self.go("inventory", asset=a), True)
+            sub, why = big, "Breakage limit"
+            button = ("Open in Asset Mgmt", lambda: self.go("assets", asset=a), True)
         else:
             color, label = (AMBER, "Maintenance") if a.get("status") == "MAINTENANCE" else (CORAL, "Faulty")
             big, small, pct = label, "Out of service", 1.0
-            sub, button = "Cannot be reserved", ("Set active", lambda: self._set_active(a), True)
-        card = HomeCard(parent, al["name"], sub)
-        ctk.CTkFrame(card.thumb, fg_color=color, height=4, width=CARD_W - 10, corner_radius=2).place(x=5, y=3)
+            sub, why = "Cannot be reserved", f"Status: {a.get('status', '')}"
+            button = ("Set active", lambda: self._set_active(a), True)
+        card = HomeCard(parent, al["name"], sub, size="tall")
+        ctk.CTkFrame(card.thumb, fg_color=color, height=5, width=card.w - 12, corner_radius=2).place(x=6, y=3)
         card.line(a.get("serial_no", ""), 9, color=MUTED)
-        card.line(short(al["message"], 26) if kind == "OUT_OF_SERVICE" else
-                  ("Low stock" if kind == "LOW_STOCK" else "Breakage limit"), 9, color=MUTED)
-        card.line(big, 16, bold=True)
+        card.line(why, 9, color=MUTED)
+        card.line(big, 18, bold=True)
         card.line(small, 9, color=MUTED)
-        meter = ctk.CTkFrame(card.body, fg_color=FIELD, height=6, corner_radius=3, width=CARD_W - 24)
-        meter.pack(anchor="w", pady=(3, 0))
+        meter = ctk.CTkFrame(card.body, fg_color=FIELD, height=7, corner_radius=3, width=card.w - 26)
+        meter.pack(anchor="w", pady=(6, 0))
         meter.pack_propagate(False)
-        fill = max(4, int((CARD_W - 24) * min(pct, 1.0)))
-        ctk.CTkFrame(meter, fg_color=color, height=6, width=fill, corner_radius=3).pack(side="left")
+        fill = max(4, int((card.w - 26) * min(pct, 1.0)))
+        ctk.CTkFrame(meter, fg_color=color, height=7, width=fill, corner_radius=3).pack(side="left")
+        for w in (0.85, 0.6):                 # light gray lines = "more details in Asset Management"
+            ctk.CTkFrame(card.body, fg_color=FIELD, height=5, corner_radius=2,
+                         width=int((card.w - 26) * w)).pack(anchor="w", pady=(8, 0))
         card.finish((label, color), [button])
         return card
 
     # ---- grid cards ---------------------------------------------------------------
     def _session_card(self, parent, s: dict) -> HomeCard:
+        """v5: a click on the card (or Join) opens the Lab Sessions tab with this session selected."""
         fav = f"template:{s['template_id']}"
+        open_it = lambda: self.go("sessions", session=s)           # noqa: E731
         card = HomeCard(parent, s["experiment"], fmt_when(s["start_time"], s["end_time"]),
-                        big=True, star=self._star(fav))
-        card.line(short(s["experiment"], 22), 10, bold=True)
-        card.line(short(s["instructor"], 26), 9, color=MUTED)
+                        size="grid", star=self._star(fav), on_click=open_it)
+        card.line(short(s["experiment"], card.chars), 10, bold=True)
+        card.line(short(s["instructor"], card.chars + 4), 10, color=MUTED)
         taken = s["total_benches"] - s["free_benches"]
         card.benches(taken, s["total_benches"])
         card.materials(s.get("materials", []), 2 if s["can_join"] else 3)
@@ -1861,16 +1953,18 @@ class HomePage(MenuPage):
         else:
             n = s["free_benches"]
             tag = (f"{n} bench{'es' if n != 1 else ''} free", MOSS)
-        buttons = [("Join", lambda: self._join(s), False)] if s["can_join"] else None
+        buttons = [("Join", open_it, False)] if s["can_join"] else None
         card.finish(tag, buttons)
         return card
 
     def _my_session_card(self, parent, s: dict) -> HomeCard:
         fav = f"template:{s['template_id']}"
         card = HomeCard(parent, s["experiment"], fmt_when(s["start_time"], s["end_time"]),
-                        big=True, star=self._star(fav))
-        card.line(short(s["experiment"], 22), 10, bold=True)
-        card.line(short(s.get("room") or fmt_when(s["start_time"], s["end_time"]), 26), 9, color=MUTED)
+                        size="grid", star=self._star(fav),
+                        on_click=lambda: self.go("approvals", session_id=s["session_id"]))
+        card.line(short(s["experiment"], card.chars), 10, bold=True)
+        card.line(short(s.get("room") or fmt_when(s["start_time"], s["end_time"]), card.chars + 4), 10,
+                  color=MUTED)
         card.benches(min(s["registered_students"], s["total_benches"]), s["total_benches"])
         buttons = None
         if s["status"] == "CHECKED_IN":
@@ -1884,29 +1978,6 @@ class HomePage(MenuPage):
             tag = RES_STATUS.get(s["status"], (s["status"], MUTED))
         card.materials(s.get("materials", []), 2 if buttons else 3)
         card.finish(tag, buttons)
-        return card
-
-    def _asset_card(self, parent, a: dict) -> HomeCard:
-        kind = asset_kind(a)
-        label, color, icon_name = ASSET_KIND[kind]
-        fav = f"asset:{a['asset_id']}"
-        card = HomeCard(parent, a["name"], stock_text(a), big=True, star=self._star(fav))
-        top = ctk.CTkFrame(card.body, fg_color="transparent", height=14)
-        top.pack(fill="x")
-        ctk.CTkLabel(top, text=a["serial_no"], font=font(11), text_color=MUTED, height=16).pack(side="left")
-        if a.get("is_low_stock"):
-            ctk.CTkLabel(top, text=" Low ", font=font(11, bold=True), text_color=CORAL, height=16,
-                         fg_color=tint(CORAL, 0.2, WHITE), corner_radius=6).pack(side="right")
-        box = ctk.CTkFrame(card.body, fg_color=FIELD, corner_radius=8, height=92)
-        box.pack(fill="x", pady=(4, 0))
-        ctk.CTkLabel(box, text="", image=icon(icon_name, color, 44)).place(relx=0.5, rely=0.5, anchor="center")
-        if self.user["role"] == "LAB_ADMIN":
-            buttons = [("Edit", lambda: self.go("assets", asset=a), True)]
-        elif a["status"] == "ACTIVE":
-            buttons = [("Book", lambda: self.go("bookings", asset=a), False)]
-        else:
-            buttons = None
-        card.finish(ASSET_STATUS.get(a["status"], (a["status"], MUTED)), buttons)
         return card
 
     # ---- button actions ----------------------------------------------------
@@ -1943,76 +2014,6 @@ class HomePage(MenuPage):
 
     def _restock(self, a: dict) -> None:
         RestockDialog(self.app, a, on_done=self._done(f"{a['name']} was restocked."))
-
-    def _join(self, s: dict) -> None:
-        JoinDialog(self.app, s, on_done=lambda r: self.app.show_tab("home", message=(
-            f"Request sent for {s['experiment']} — your bench: {r['bench']}. "
-            "Your instructor will approve it; you'll get a message in your Inbox.", "success")))
-
-
-class InboxPage(MenuPage):
-    """In-app e-mails (notifications) from database.py v2.3. Click a message to read it."""
-    tab = "inbox"
-    window_title = "Inbox"
-
-    def build(self, **_):
-        self.header("Inbox")
-        bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", pady=(4, 10))
-        ctk.CTkLabel(bar, text="Messages about your requests, approvals and reminders.",
-                     font=font(13), text_color=MUTED).pack(side="left")
-        link(bar, "Mark all as read", self._mark_all, size=13).pack(side="right")
-        self.listbox = ctk.CTkFrame(self, fg_color="transparent")
-        self.listbox.pack(fill="x")
-        ctk.CTkLabel(self.listbox, text="Loading…", font=font(13), text_color=MUTED).pack(anchor="w")
-        self.app.run_task(lambda: self.app.home_service.inbox(self.user), self._loaded,
-                          lambda e: self.notice.show(str(e), "error"), owner=self)
-
-    def _loaded(self, messages: list[dict]) -> None:
-        for w in self.listbox.winfo_children():
-            w.destroy()
-        if not messages:
-            ctk.CTkLabel(self.listbox, text="Your inbox is empty.", font=font(13),
-                         text_color=MUTED).pack(anchor="w")
-        for m in messages:
-            self._row(m)
-
-    def _row(self, m: dict) -> None:
-        card = ctk.CTkFrame(self.listbox, fg_color=WHITE, corner_radius=8, border_width=1,
-                            border_color=BORDER, cursor="hand2")
-        card.pack(fill="x", pady=(0, 8))
-        head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=14, pady=10)
-        dot = ctk.CTkLabel(head, text="", image=icon("dot", CORAL if not m["is_read"] else BORDER, 9), width=14)
-        dot.pack(side="left")
-        title = ctk.CTkLabel(head, text=m["title"], font=font(13, bold=not m["is_read"]), text_color=TEXT)
-        title.pack(side="left", padx=(6, 0))
-        when = local(m["deliver_at"])
-        ctk.CTkLabel(head, text=f"{fmt_day(when)} {when:%H:%M}", font=font(12),
-                     text_color=MUTED).pack(side="right")
-        body = ctk.CTkFrame(card, fg_color="transparent")
-        ctk.CTkLabel(body, text=f"To: {m.get('recipient_email') or ''}", font=font(12),
-                     text_color=MUTED, anchor="w").pack(fill="x")
-        ctk.CTkLabel(body, text=m["body"], font=font(13), text_color=TEXT, justify="left", anchor="w",
-                     wraplength=700).pack(fill="x", pady=(6, 0))
-
-        def toggle(_e=None):
-            if body.winfo_ismapped():
-                body.pack_forget()
-                return
-            body.pack(fill="x", padx=36, pady=(0, 12))
-            if not m["is_read"]:
-                m["is_read"] = True
-                title.configure(font=font(13))
-                dot.configure(image=icon("dot", BORDER, 9))
-                self.app.run_task(lambda: self.app.home_service.mark_read(self.user, m["notification_id"]),
-                                  lambda _r: self.app.refresh_badges(), lambda _e: None)
-        bind_all(head, "<Button-1>", toggle)
-
-    def _mark_all(self) -> None:
-        self.app.run_task(lambda: self.app.home_service.mark_all_read(self.user),
-                          lambda _r: self.app.show_tab("inbox"), lambda e: self.notice.show(str(e), "error"),
-                          owner=self)
 
 
 class ComingSoonPage(MenuPage):
@@ -2068,7 +2069,1294 @@ class Member1Page(MenuPage):
 
 
 # =====================================================================
-# 9d) SMALL POP-UP WINDOWS  (join a session, restock, confirm)
+# 9f) STEP 7 PAGES  (design main-menu/v5)
+#     Lab Sessions (Undergraduate: join with a bench | Instructor: create from a template),
+#     Bookings (Graduate), Approvals (Instructor), Inbox (Gmail style)
+# =====================================================================
+def panel(parent, **kwargs) -> ctk.CTkFrame:
+    """Big white box with rounded corners (the two halves of a step-7 page)."""
+    return ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=16, border_width=1, border_color=BORDER, **kwargs)
+
+
+def text(parent, value: str, size: int = 13, bold: bool = False, color: str = TEXT, **kwargs) -> ctk.CTkLabel:
+    return ctk.CTkLabel(parent, text=value, font=font(size, bold=bold), text_color=color, anchor="w",
+                        justify="left", **kwargs)
+
+
+def field_title(parent, title: str, hint: str = "") -> ctk.CTkFrame:
+    """'Lab bench · only benches free 14:00–16:00 are listed'"""
+    row = ctk.CTkFrame(parent, fg_color="transparent")
+    text(row, title, 14, bold=True, height=22).pack(side="left")
+    if hint:
+        text(row, f" · {hint}", 12, color=MUTED, height=22).pack(side="left")
+    return row
+
+
+def outline_button(parent, label: str, command: Callable, image=None, width: int = 110,
+                   color: str = TEXT, height: int = 38) -> ctk.CTkButton:
+    return ctk.CTkButton(parent, text=label, command=command, image=image, compound="left", width=width,
+                         height=height, corner_radius=height // 2, fg_color=WHITE, hover_color=FIELD,
+                         border_width=1, border_color=BORDER, text_color=color, font=font(13, bold=True))
+
+
+def green_button(parent, label: str, command: Callable, width: int = 140, height: int = 38) -> ctk.CTkButton:
+    return ctk.CTkButton(parent, text=label, command=command, width=width, height=height,
+                         corner_radius=height // 2, fg_color=MOSS, hover_color=MOSS_HOVER, text_color=WHITE,
+                         text_color_disabled="#EEF4EA", font=font(13, bold=True))
+
+
+def icon_entry(parent, icon_name: str, value: str = "", placeholder: str = "",
+               on_change: Optional[Callable] = None) -> PillEntry:
+    """Gray pill input with a small icon on the left (date / time fields)."""
+    entry = PillEntry(parent, placeholder)
+    ctk.CTkLabel(entry, text="", image=icon(icon_name, MUTED, 15), width=18).pack(
+        side="left", padx=(14, 0), before=entry.entry)
+    entry.entry.pack_configure(padx=(6, 14))
+    entry.set(value)
+    if on_change:
+        entry.entry.bind("<FocusOut>", lambda _e: on_change(), add="+")
+        entry.entry.bind("<Return>", lambda _e: on_change(), add="+")
+    return entry
+
+
+def short_person(full_name: str) -> str:
+    """'Prof. Dr. Elif Kaya' -> 'Prof. Kaya',  'Dr. Ali Şahin' -> 'Dr. Şahin'"""
+    words = (full_name or "").split()
+    titles = [w for w in words if w.endswith(".")]
+    return f"{titles[0]} {words[-1]}" if titles and len(words) > 1 else full_name
+
+
+def short_room(room: Optional[str]) -> str:
+    """'Chemistry Lab A (Z-12)' -> 'Lab A'"""
+    found = re.search(r"Lab \w+", room or "")
+    return found.group(0) if found else (room or "")
+
+
+def when_range(s: dict) -> str:
+    """'Today 14:00–16:00'"""
+    return f"{fmt_day(s['start_time'])} {local(s['start_time']):%H:%M}–{local(s['end_time']):%H:%M}"
+
+
+def count_badge(parent, n: int) -> ctk.CTkLabel:
+    if n:
+        return ctk.CTkLabel(parent, text=str(n), fg_color=CORAL, text_color=WHITE, corner_radius=10,
+                            font=font(11, bold=True), width=22, height=20)
+    return ctk.CTkLabel(parent, text="0", text_color=MUTED, font=font(12), width=22)
+
+
+class ChipTabs(ctk.CTkFrame):
+    """'This week | Next week | Joined' — one is selected (light green)."""
+
+    def __init__(self, parent, values: list[tuple[str, str]], command: Callable[[str], None], active: str):
+        super().__init__(parent, fg_color="transparent")
+        self.command, self.active = command, active
+        self.buttons: dict[str, ctk.CTkButton] = {}
+        for key, label in values:
+            b = ctk.CTkButton(self, text=label, height=32, corner_radius=16, border_width=1,
+                              font=font(13), width=40, command=lambda k=key: self.select(k, True))
+            b.pack(side="left", padx=(0, 8))
+            self.buttons[key] = b
+        self.select(active)
+
+    def select(self, key: str, notify: bool = False) -> None:
+        self.active = key
+        for k, b in self.buttons.items():
+            on = k == key
+            b.configure(fg_color=LGREEN if on else WHITE, hover_color=LGREEN if on else FIELD,
+                        border_color=MOSS if on else BORDER, text_color=DGREEN if on else TEXT)
+        if notify:
+            self.command(key)
+
+    def rename(self, key: str, label: str) -> None:
+        self.buttons[key].configure(text=label)
+
+
+BENCH_LOOK = {   # state -> (background, border, text colour, second line)
+    "free": (WHITE, BORDER, TEXT, "free"),
+    "taken": ("#E4F3FB", SKY, "#1F6E96", "taken"),
+    "busy": (FIELD, BORDER, "#9A9A9A", "busy"),
+    "mine": (LGREEN, MOSS, DGREEN, "yours"),
+    "chosen": (LGREEN, MOSS, DGREEN, "your choice"),
+    "selected": (LGREEN, MOSS, DGREEN, "selected"),
+}
+
+
+def bench_tile(parent, name: str, state: str, command: Optional[Callable] = None,
+               width: int = 76) -> ctk.CTkFrame:
+    """Small bench box: icon + 'Bench 3' + 'free / taken / your choice'."""
+    bg, border, color, word = BENCH_LOOK[state]
+    tile = ctk.CTkFrame(parent, fg_color=bg, border_color=border, border_width=2, corner_radius=8,
+                        width=width, height=64)
+    tile.pack_propagate(False)
+    ctk.CTkLabel(tile, text="", image=icon("bench", color, 18), height=20).pack(pady=(6, 0))
+    ctk.CTkLabel(tile, text=name.replace("Lab ", ""), font=font(12, bold=True), text_color=color,
+                 height=16).pack()
+    ctk.CTkLabel(tile, text=word, font=font(10), text_color=color, height=14).pack()
+    if command:
+        tile.configure(cursor="hand2")
+        bind_all(tile, "<Button-1>", lambda _e: command())
+    return tile
+
+
+def default_slot() -> tuple[datetime, datetime]:
+    """Next full hour (or tomorrow 10:00 in the evening), 2 hours long."""
+    now = datetime.now().astimezone()
+    start = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    if start.hour >= 20 or start.hour < 8:
+        start = (start + timedelta(days=1 if start.hour >= 20 else 0)).replace(hour=10)
+    return start, start + timedelta(hours=2)
+
+
+class StepPage(MenuPage):
+    """Base of the step-7 pages: header + two white panels side by side."""
+
+    def two_panels(self, left_width: int = 0, right_width: int = 0, min_height: int = 560):
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True)
+        body.grid_rowconfigure(0, weight=1, minsize=min_height)
+        if left_width:            # narrow list on the left, wide detail on the right
+            body.grid_columnconfigure(1, weight=1)
+            left = panel(body, width=left_width)
+            left.grid(row=0, column=0, sticky="nsw", padx=(0, 16))
+            left.grid_propagate(False)
+            left.pack_propagate(False)
+            right = panel(body)
+            right.grid(row=0, column=1, sticky="nsew")
+        else:                     # wide form on the left, narrow box on the right
+            body.grid_columnconfigure(0, weight=1)
+            left = panel(body)
+            left.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+            right = panel(body, width=right_width)
+            right.grid(row=0, column=1, sticky="nse")
+            right.grid_propagate(False)
+            right.pack_propagate(False)
+        return left, right
+
+    def failed(self, exc: Exception) -> None:
+        self.notice.show(str(exc), "error", after=self.winfo_children()[0])
+        self.app.content._parent_canvas.yview_moveto(0)
+
+
+# ---------------------------------------------------------------------
+# Lab Sessions — UNDERGRADUATE: pick a session, choose a bench, send the request (FR-06)
+# ---------------------------------------------------------------------
+class StudentSessionsPage(StepPage):
+    tab = "sessions"
+    window_title = "Lab Sessions"
+
+    def build(self, session: Optional[dict] = None, session_id: Optional[int] = None,
+              reservation_id: Optional[int] = None, message: Optional[tuple] = None, **_):
+        self.header("Lab Sessions")
+        if message:
+            self.toast(*message)
+        self.want = session["session_id"] if session else session_id
+        self.want_reservation = reservation_id
+        self.left, self.right = self.two_panels(left_width=360)
+        self.chips = ChipTabs(self.left, [("0", "This week"), ("1", "Next week"), ("joined", "Joined")],
+                              self._filter, "0")
+        self.chips.pack(anchor="w", padx=18, pady=(16, 6))
+        self.count = text(self.left, "Loading…", 12, color=MUTED)
+        self.count.pack(anchor="w", padx=20, pady=(0, 6))
+        self.rows = ctk.CTkFrame(self.left, fg_color="transparent")
+        self.rows.pack(fill="both", expand=True, pady=(0, 10))
+        self.detail = ctk.CTkFrame(self.right, fg_color="transparent")
+        self.detail.pack(fill="both", expand=True, padx=26, pady=20)
+        logic = self.app.reservations
+
+        def load():
+            return logic.week_sessions(self.user), {t["template_id"]: t for t in logic.templates()}
+        self.app.run_task(load, self._loaded, self.failed, owner=self)
+
+    def _loaded(self, data) -> None:
+        self.sessions, self.templates = data
+        pick = None
+        for s in self.sessions:
+            if s["session_id"] == self.want or (self.want_reservation
+                                                and s["my_reservation_id"] == self.want_reservation):
+                pick = s
+        if pick is None:            # first session the student can still join, else the first one
+            pick = next((s for s in self.sessions if s["can_join"]), None) or \
+                next(iter(self.sessions), None)
+        self.selected = pick
+        self.chips.select(str(pick["week"]) if pick else "0")
+        self._filter(self.chips.active)
+        if pick:
+            self._select(pick)
+        else:
+            text(self.detail, "No lab sessions for you in these two weeks.", 14, color=MUTED).pack(anchor="w")
+
+    def _filter(self, key: str) -> None:
+        for w in self.rows.winfo_children():
+            w.destroy()
+        if key == "joined":
+            shown = [s for s in self.sessions if s["my_status"]]
+        else:
+            shown = [s for s in self.sessions if str(s["week"]) == key]
+        year = self.user.get("class_year")
+        who = f"{ordinal(year)}-year students" if year else "you"
+        n = len(shown)
+        self.count.configure(text=f"{n} lab session{'s' if n != 1 else ''} for {who}")
+        self.row_widgets = {}
+        for s in shown:
+            self._row(s)
+        if not shown:
+            text(self.rows, "Nothing here yet.", 13, color=MUTED).pack(anchor="w", padx=20, pady=10)
+        self._paint_rows()
+
+    def _row(self, s: dict) -> None:
+        row = ctk.CTkFrame(self.rows, fg_color=WHITE, corner_radius=0, height=74, cursor="hand2")
+        row.pack(fill="x", padx=1)
+        row.pack_propagate(False)
+        bar = ctk.CTkFrame(row, fg_color=MOSS, width=4, corner_radius=0)
+        right = ctk.CTkFrame(row, fg_color="transparent")
+        right.pack(side="right", padx=16)
+        if s["my_status"]:
+            label, color = RES_STATUS[s["my_status"]]
+            tag_chip(right, f"You: {'Pending' if s['my_status'] == 'PENDING_APPROVAL' else label}",
+                     color).pack()
+        elif s["end_time"] <= datetime.now().astimezone():
+            text(right, "Finished", 13, color=MUTED).pack()
+        elif s["free_benches"] == 0:
+            text(right, "Full", 13, bold=True, color=CORAL).pack()
+        else:
+            n = s["free_benches"]
+            text(right, f"{n} bench{'es' if n != 1 else ''} free", 13, bold=True, color=MOSS).pack()
+        names = ctk.CTkFrame(row, fg_color="transparent")
+        names.pack(side="left", fill="x", padx=(18, 4), pady=12)
+        tight = bool(s["my_status"])               # the "You: ..." chip takes more room
+        text(names, short(s["experiment"], 22 if tight else 27), 14, bold=True, height=22).pack(anchor="w")
+        text(names, short(f"{when_range(s)} · {short_person(s['instructor'])}", 26 if tight else 34), 12,
+             color=MUTED, height=18).pack(anchor="w")
+        ctk.CTkFrame(self.rows, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x", padx=1)
+        bind_all(row, "<Button-1>", lambda _e: self._select(s))
+        self.row_widgets[s["session_id"]] = (row, bar, names)
+
+    def _paint_rows(self) -> None:
+        for sid, (row, bar, names) in self.row_widgets.items():
+            on = self.selected is not None and sid == self.selected["session_id"]
+            row.configure(fg_color=LGREEN if on else WHITE)
+            if on:
+                bar.pack(side="left", fill="y", before=names)
+            else:
+                bar.pack_forget()
+
+    # ---- right side ------------------------------------------------------
+    def _select(self, s: dict) -> None:
+        self.selected = s
+        self._paint_rows()
+        for w in self.detail.winfo_children():
+            w.destroy()
+        text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
+        self.app.run_task(lambda: self.app.reservations.session_detail(self.user, s),
+                          lambda d: self._show(s, d), self.failed, owner=self)
+
+    def _show(self, s: dict, d: dict) -> None:
+        if self.selected is not s:
+            return
+        for w in self.detail.winfo_children():
+            w.destroy()
+        self.choice: Optional[int] = None
+        self.benches = d["benches"]
+        top = ctk.CTkFrame(self.detail, fg_color="transparent")
+        top.pack(fill="x")
+        text(top, s["experiment"], 21, bold=True).pack(side="left")
+        free = sum(1 for b in d["benches"] if b["state"] == "free")
+        tag_chip(top, f"{free} of {len(d['benches'])} benches free", MOSS if free else CORAL).pack(side="right")
+        category = self.templates.get(s["template_id"], {}).get("category", "")
+        text(self.detail, f"Template: {category} · materials are added for you", 12, color=MUTED).pack(anchor="w")
+        start = local(s["start_time"])
+        day = fmt_day(start)
+        day = f"{day}, {start:%a %d/%m}" if day in ("Today", "Tomorrow", "Yesterday") else f"{start:%a %d/%m/%Y}"
+        info = (("clock", f"{day} · {start:%H:%M}–{local(s['end_time']):%H:%M}"),
+                ("pin", s.get("room") or "Room to be announced"),
+                ("users", " · ".join(x for x in (s["instructor"], s.get("target_group")) if x)))
+        for icon_name, value in info:
+            line = ctk.CTkFrame(self.detail, fg_color="transparent")
+            line.pack(anchor="w", pady=(4, 0))
+            ctk.CTkLabel(line, text="", image=icon(icon_name, MUTED, 15), width=20).pack(side="left")
+            text(line, value, 14).pack(side="left", padx=(6, 0))
+
+        cols = ctk.CTkFrame(self.detail, fg_color="transparent")
+        cols.pack(fill="x", pady=(16, 0))
+        cols.grid_columnconfigure(0, weight=1)
+        form = ctk.CTkFrame(cols, fg_color="transparent")
+        form.grid(row=0, column=0, sticky="nw", padx=(0, 18))
+        side = ctk.CTkFrame(cols, fg_color="transparent", width=250)
+        side.grid(row=0, column=1, sticky="ne")
+        self._materials(side, d)
+
+        if s["can_join"]:
+            field_title(form, "1. Choose your bench").pack(anchor="w")
+            self.bench_row = ctk.CTkFrame(form, fg_color="transparent")
+            self.bench_row.pack(anchor="w", pady=(6, 4))
+            self._paint_benches()
+            text(form, "Leave it as it is to get the first free bench.", 12, color=MUTED).pack(anchor="w")
+            field_title(form, "2. Confirm who you are").pack(anchor="w", pady=(16, 6))
+            two = ctk.CTkFrame(form, fg_color="transparent")
+            two.pack(fill="x")
+            two.grid_columnconfigure((0, 1), weight=1, uniform="who")
+            self.name = PillEntry(two, "Full name, e.g. Ayşe Yılmaz")
+            self.name.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+            self.email = PillEntry(two, "University e-mail", on_enter=lambda: self._send(s))
+            self.email.grid(row=0, column=1, sticky="ew")
+            self.enter_chain(self.name, self.email)
+            text(form, "Must match your account. Your instructor approves the request; the answer "
+                       "comes to your Inbox.", 12, color=MUTED, wraplength=390).pack(anchor="w", pady=(8, 0))
+            self.msg = MessageBox(form)
+            buttons = ctk.CTkFrame(form, fg_color="transparent")
+            buttons.pack(fill="x", pady=(14, 0))
+            self.send_btn = green_button(buttons, "Send request", lambda: self._send(s), width=130)
+            self.send_btn.pack(side="right")
+            outline_button(buttons, "Cancel", lambda: self._show(s, d), width=90).pack(side="right", padx=10)
+        else:
+            self.bench_row = ctk.CTkFrame(form, fg_color="transparent")
+            field_title(form, "Benches").pack(anchor="w")
+            self.bench_row.pack(anchor="w", pady=(6, 10))
+            self._paint_benches(clickable=False)
+            mine = next((b["name"] for b in d["benches"] if b["state"] == "mine"), "")
+            if s["my_status"]:
+                label, color = RES_STATUS[s["my_status"]]
+                note = f"You asked to join this session{f' at {mine}' if mine else ''}. Status: {label}."
+                if s["my_status"] == "PENDING_APPROVAL":
+                    note += " Your instructor will answer soon; the answer comes to your Inbox."
+            elif s["end_time"] <= datetime.now().astimezone():
+                note, color = "This session is over.", MUTED
+            elif s["free_benches"] == 0:
+                note, color = "This session is full. Try another session.", CORAL
+            else:
+                note, color = "You cannot join this session.", MUTED
+            box = ctk.CTkFrame(form, fg_color=tint(color, 0.14, WHITE), corner_radius=8)
+            box.pack(fill="x")
+            text(box, note, 13, wraplength=370).pack(anchor="w", padx=14, pady=10)
+
+    def _materials(self, side, d: dict) -> None:
+        text(side, "Your materials (from the template)", 14, bold=True).pack(anchor="w", pady=(0, 6))
+        for name, _kind, qty in d["materials"]:
+            r = ctk.CTkFrame(side, fg_color="transparent", height=34, width=250)
+            r.pack(fill="x")
+            r.pack_propagate(False)
+            text(r, short(name, 27), 12).pack(side="left", padx=8)
+            text(r, qty, 12).pack(side="right", padx=8)
+            ctk.CTkFrame(side, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
+        if d["devices"]:
+            text(side, f"Devices ({', '.join(d['devices'])}) belong to the session.", 12, color=MUTED,
+                 wraplength=240).pack(anchor="w", pady=(8, 0))
+
+    def _paint_benches(self, clickable: bool = True) -> None:
+        for w in self.bench_row.winfo_children():
+            w.destroy()
+        for i, b in enumerate(self.benches):
+            state = b["state"]
+            if clickable and state == "free" and b["asset_id"] == self.choice:
+                state = "chosen"
+            cmd = (lambda a=b["asset_id"]: self._choose(a)) if clickable and b["state"] == "free" else None
+            bench_tile(self.bench_row, b["name"], state, cmd, width=60).grid(row=i // 6, column=i % 6,
+                                                                              padx=(0, 6), pady=(0, 6))
+
+    def _choose(self, asset_id: int) -> None:
+        self.choice = None if self.choice == asset_id else asset_id
+        self._paint_benches()
+
+    def _send(self, s: dict) -> None:
+        self.msg.hide()
+        self.send_btn.configure(state="disabled", text="Sending…")
+
+        def ok(result: dict) -> None:
+            self.app.invalidate_home()
+            self.app.refresh_badges()
+            self.app.show_tab("sessions", session_id=s["session_id"], message=(
+                f"Request sent for {s['experiment']} — your bench: {result['bench']}. "
+                "Your instructor will approve it; you'll get a message in your Inbox.", "success"))
+
+        def fail(exc: Exception) -> None:
+            self.send_btn.configure(state="normal", text="Send request")
+            self.msg.show(str(exc), "error")
+        self.app.run_task(lambda: self.app.home_service.join_session(
+            self.user, s["session_id"], self.name.get(), self.email.get(), bench_id=self.choice),
+            ok, fail, owner=self)
+
+
+# ---------------------------------------------------------------------
+# Bookings — GRADUATE: research / thesis booking with template auto-fill (FR-03, FR-04, FR-05)
+# ---------------------------------------------------------------------
+class BookingPage(StepPage):
+    tab = "bookings"
+    window_title = "Bookings"
+    NO_BENCH = "No bench needed"
+
+    def build(self, template: Optional[dict] = None, asset: Optional[dict] = None,
+              message: Optional[tuple] = None, **_):
+        self.header("Bookings")
+        if message:
+            self.toast(*message)
+        self.form, self.side = self.two_panels(right_width=300)
+        self.rows: list[dict] = []
+        self.avail: dict[int, float] = {}
+        self.bench_ids: dict[str, int] = {}
+        self.wanted_template, self.wanted_asset = template, asset
+        text(self.form, "New booking", 20, bold=True).pack(anchor="w", padx=26, pady=(18, 6))
+        self.body = ctk.CTkFrame(self.form, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=26, pady=(0, 18))
+        text(self.body, "Loading…", 13, color=MUTED).pack(anchor="w")
+        text(self.side, "My bookings", 17, bold=True).pack(anchor="w", padx=22, pady=(18, 6))
+        self.list_box = ctk.CTkFrame(self.side, fg_color="transparent")
+        self.list_box.pack(fill="x", padx=3)
+        logic = self.app.reservations
+        self.app.run_task(lambda: (logic.templates(), logic.assets(), logic.my_bookings(self.user)),
+                          self._loaded, self.failed, owner=self)
+
+    def _loaded(self, data) -> None:
+        templates, assets, bookings = data
+        self.templates = {t["name"]: t for t in templates}
+        self.assets = assets
+        self._fill_list(bookings)
+        for w in self.body.winfo_children():
+            w.destroy()
+        b = self.body
+        b.grid_columnconfigure((0, 1, 2), weight=1, uniform="bk")
+        field_title(b, "Purpose").grid(row=0, column=0, sticky="w")
+        field_title(b, "Experiment template", "fills the materials (FR-03)").grid(row=0, column=1, columnspan=2,
+                                                                                  sticky="w", padx=(16, 0))
+        self.purpose = Segment(b, ["Research", "Thesis"])
+        self.purpose.grid(row=1, column=0, sticky="ew", pady=(4, 12))
+        names = list(self.templates) or ["(no templates)"]
+        self.template = pill_menu(b, names, command=lambda _v: self._template_changed())
+        self.template.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(16, 0), pady=(4, 12))
+        start, end = default_slot()
+        if self.wanted_template:
+            start = self.wanted_template.get("start") or start
+            end = self.wanted_template.get("end") or end
+            if self.wanted_template.get("name") in self.templates:
+                self.template.set(self.wanted_template["name"])
+        for col, title in enumerate(("Date", "Start", "End")):
+            field_title(b, title).grid(row=2, column=col, sticky="w", padx=(16 if col else 0, 0))
+        self.date = icon_entry(b, "calendar", f"{local(start):%d/%m/%Y}", "DD/MM/YYYY", self._time_changed)
+        self.start = icon_entry(b, "clock", f"{local(start):%H:%M}", "14:00", self._time_changed)
+        self.end = icon_entry(b, "clock", f"{local(end):%H:%M}", "16:00", self._time_changed)
+        for col, e in enumerate((self.date, self.start, self.end)):
+            e.grid(row=3, column=col, sticky="ew", padx=(16 if col else 0, 0), pady=(4, 12))
+        self.bench_title = field_title(b, "Lab bench", "only free benches are listed")
+        self.bench_title.grid(row=4, column=0, columnspan=3, sticky="w")
+        self.bench = pill_menu(b, [self.NO_BENCH])
+        self.bench.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 14))
+
+        head = ctk.CTkFrame(b, fg_color="transparent")
+        head.grid(row=6, column=0, columnspan=3, sticky="ew")
+        text(head, "Materials", 14, bold=True).pack(side="left")
+        self.add_link = link(head, "+ Add item", lambda: None, size=13, underline=False)
+        self.add_link.pack(side="right")
+        self.add_link.bind("<Button-1>", self._add_menu)
+        self.table = ctk.CTkFrame(b, fg_color="transparent")
+        self.table.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.table.grid_columnconfigure(0, weight=1)
+        bottom = ctk.CTkFrame(b, fg_color="transparent")
+        bottom.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        self.book_btn = green_button(bottom, "Book", self._book, width=110)
+        self.book_btn.pack(side="right")
+        outline_button(bottom, "Cancel", lambda: self.go("bookings"), width=110).pack(side="right", padx=10)
+        self.warning = text(bottom, "", 13, color=CORAL, wraplength=420)
+        self.warning.pack(side="left")
+        self.msg = MessageBox(b)
+
+        self._template_changed(keep_asset=True)
+
+    # ---- my bookings (right) -------------------------------------------------
+    def _fill_list(self, bookings: list[dict]) -> None:
+        for w in self.list_box.winfo_children():
+            w.destroy()
+        if not bookings:
+            text(self.list_box, "No bookings yet.", 13, color=MUTED).pack(anchor="w", padx=22, pady=6)
+        for r in bookings:
+            row = ctk.CTkFrame(self.list_box, fg_color="transparent", height=62)
+            row.pack(fill="x", padx=1)
+            row.pack_propagate(False)
+            label, color = RES_STATUS.get(r["status"], (r["status"], MUTED))
+            tag_chip(row, label, color, small=True).pack(side="right", padx=(0, 14))
+            names = ctk.CTkFrame(row, fg_color="transparent")
+            names.pack(side="left", padx=(20, 4), pady=8)
+            text(names, short(r["template"], 22), 14, bold=True, height=20).pack(anchor="w")
+            bench = f" · {r['bench'].replace('Lab ', '')}" if r["bench"] else ""
+            text(names, f"{fmt_day(r['start_time'])} {local(r['start_time']):%H:%M}{bench}", 12,
+                 color=MUTED, height=16).pack(anchor="w")
+            ctk.CTkFrame(self.list_box, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x", padx=1)
+        text(self.side, "Graduate bookings are approved at once (no instructor approval).", 12,
+             color=MUTED, wraplength=250).pack(anchor="w", padx=22, pady=(14, 0))
+
+    # ---- template -> materials table ---------------------------------------------
+    def _template_changed(self, keep_asset: bool = False) -> None:
+        t = self.templates.get(self.template.get())
+        extra = self.wanted_asset if keep_asset else None
+
+        def done(materials: list[dict]) -> None:
+            self.rows = [{"asset_id": m["asset_id"], "name": m["name"], "category": m["category"],
+                          "unit": m["unit"], "qty": fmt_qty(m["qty"])}
+                         for m in materials if not is_bench(m["name"])]
+            if extra and not is_bench(extra.get("name", "")) and \
+                    all(r["asset_id"] != extra["asset_id"] for r in self.rows):
+                self.rows.append({"asset_id": extra["asset_id"], "name": extra["name"],
+                                  "category": extra["category"], "unit": extra["unit"], "qty": "1"})
+            self._time_changed()
+        if t is None:
+            done([])
+        else:
+            self.app.run_task(lambda: self.app.reservations.template_materials(t["template_id"]),
+                              done, self.failed, owner=self)
+
+    def _period(self):
+        try:
+            return parse_period(self.date.get(), self.start.get(), self.end.get())
+        except AppError:
+            return None
+
+    def _time_changed(self) -> None:
+        """Date or time changed -> ask the database for free benches + available quantities."""
+        period = self._period()
+        self._draw_table()
+        if period is None:
+            self._check()
+            return
+        start, end = period
+        self.bench_title.winfo_children()[1].configure(
+            text=f" · only benches free {local(start):%H:%M}–{local(end):%H:%M} are listed")
+        ids = [r["asset_id"] for r in self.rows]
+        logic = self.app.reservations
+
+        def done(result) -> None:
+            benches, self.avail = result
+            self.bench_ids = {b["name"]: b["asset_id"] for b in benches}
+            values = list(self.bench_ids) + [self.NO_BENCH]
+            current = self.bench.get()
+            self.bench.configure(values=values)
+            self.bench.set(current if current in self.bench_ids else values[0])
+            self._draw_table()
+        self.app.run_task(lambda: (logic.free_benches(start, end), logic.availability(ids, start, end)),
+                          done, self.failed, owner=self)
+
+    def _draw_table(self) -> None:
+        for w in self.table.winfo_children():
+            w.destroy()
+        for col, title in enumerate(("Item", "Quantity", "Available then", "")):
+            text(self.table, title, 13, bold=True, color=MUTED).grid(row=0, column=col, sticky="w",
+                                                                    padx=(12 if col == 0 else 0, 10), pady=(0, 4))
+        ctk.CTkFrame(self.table, fg_color=BORDER, height=1, corner_radius=0).grid(row=1, column=0, columnspan=4,
+                                                                                 sticky="ew")
+        self.status_labels = {}
+        for i, r in enumerate(self.rows):
+            base = 2 + i * 2
+            names = ctk.CTkFrame(self.table, fg_color="transparent")
+            names.grid(row=base, column=0, sticky="w", padx=12, pady=6)
+            text(names, short(r["name"], 34), 14, bold=True, height=20).pack(anchor="w")
+            text(names, r["category"].title(), 12, color=MUTED, height=16).pack(anchor="w")
+            qty = ctk.CTkEntry(self.table, width=96, height=34, corner_radius=17, border_width=0, fg_color=FIELD,
+                               text_color=TEXT, font=font(14), justify="center")
+            qty.insert(0, r["qty"] + (" ml" if r["unit"] == "ML" else ""))
+            qty.grid(row=base, column=1, sticky="w", padx=(0, 30))
+            qty.bind("<KeyRelease>", lambda _e, r=r, q=qty: self._qty_changed(r, q), add="+")
+            status = text(self.table, "…", 14, bold=True, color=MUTED, width=170)
+            status.grid(row=base, column=2, sticky="w")
+            self.status_labels[r["asset_id"]] = status
+            ctk.CTkButton(self.table, text="", image=icon("trash", MUTED, 16), width=34, height=30,
+                          fg_color="transparent", hover_color=FIELD, corner_radius=15,
+                          command=lambda r=r: self._remove(r)).grid(row=base, column=3, padx=(10, 10))
+            ctk.CTkFrame(self.table, fg_color=FIELD, height=1, corner_radius=0).grid(row=base + 1, column=0,
+                                                                                    columnspan=4, sticky="ew")
+        if not self.rows:
+            text(self.table, "No materials. Choose a template or press + Add item.", 13,
+                 color=MUTED).grid(row=2, column=0, columnspan=4, sticky="w", padx=12, pady=10)
+        self._check()
+
+    def _qty_changed(self, r: dict, entry) -> None:
+        r["qty"] = entry.get().replace("ml", "").strip()
+        self._check()
+
+    def _remove(self, r: dict) -> None:
+        self.rows.remove(r)
+        self._draw_table()
+
+    def _add_menu(self, event) -> None:
+        """'+ Add item' -> menu by kind (Devices / Glassware / Chemicals)."""
+        m = tk.Menu(self, tearoff=0, font=(FONT_FAMILY, 10))
+        for cat, label in (("DEVICE", "Devices"), ("GLASSWARE", "Glassware"), ("CHEMICAL", "Chemicals")):
+            sub = tk.Menu(m, tearoff=0, font=(FONT_FAMILY, 10))
+            for a in self.assets:
+                if a["category"] == cat:
+                    sub.add_command(label=f"{a['name']}  ({a['serial_no']})", command=lambda a=a: self._add(a))
+            m.add_cascade(label=label, menu=sub)
+        m.tk_popup(event.x_root, event.y_root)
+
+    def _add(self, a: dict) -> None:
+        if any(r["asset_id"] == a["asset_id"] for r in self.rows):
+            return
+        self.rows.append({"asset_id": a["asset_id"], "name": a["name"], "category": a["category"],
+                          "unit": a["unit"], "qty": "1"})
+        self._time_changed()
+
+    def _check(self) -> None:
+        """Green ✓ / red ✕ per row; Book is disabled while something is short."""
+        period = self._period()
+        short_items = []
+        for r in self.rows:
+            label = self.status_labels.get(r["asset_id"])
+            if label is None:
+                continue
+            if period is None or r["asset_id"] not in self.avail:
+                label.configure(text="…", text_color=MUTED)
+                continue
+            have = self.avail[r["asset_id"]]
+            try:
+                want = float(r["qty"].replace(",", "."))
+            except ValueError:
+                want = -1
+            unit = "ml" if r["unit"] == "ML" else "pcs"
+            if r["category"] == "DEVICE":
+                ok_text = f"free {local(period[0]):%H:%M}–{local(period[1]):%H:%M}"
+                bad_text = "busy at that time"
+            else:
+                ok_text = bad_text = f"{fmt_qty(have)} {unit}"
+            ok = 0 < want <= have
+            label.configure(text=("✓ " + ok_text) if ok else ("✕ " + bad_text), text_color=MOSS if ok else CORAL)
+            if not ok:
+                short_items.append((r, have, unit, want))
+        if period is None:
+            self.warning.configure(text="Enter a date (DD/MM/YYYY) and a start / end time (HH:MM).")
+        elif short_items:
+            r, have, unit, want = short_items[0]
+            self.warning.configure(text=(f"{r['name']}: enter a quantity." if want <= 0 else
+                                         f"{r['name']}: only {fmt_qty(have)} {unit} available at that time. "
+                                         "Lower the quantity or pick another time."))
+        else:
+            self.warning.configure(text="")
+        bad = period is None or bool(short_items)
+        self.book_btn.configure(state="disabled" if bad else "normal", fg_color="#A9C29C" if bad else MOSS)
+
+    def _book(self) -> None:
+        self.msg.hide()
+        try:
+            start, end = parse_period(self.date.get(), self.start.get(), self.end.get())
+        except AppError as exc:
+            self.msg.show(str(exc), "error")
+            return
+        t = self.templates.get(self.template.get())
+        bench_id = self.bench_ids.get(self.bench.get())
+        self.book_btn.configure(state="disabled", text="Booking…")
+
+        def ok(_r) -> None:
+            self.app.invalidate_home()
+            self.app.show_tab("bookings", message=(
+                f"Booked: {t['name']} · {fmt_when(start, end)}. Graduate bookings are approved at once.",
+                "success"))
+
+        def fail(exc: Exception) -> None:
+            self.book_btn.configure(state="normal", text="Book")
+            self.msg.show(str(exc), "error")
+        self.app.run_task(lambda: self.app.reservations.create_booking(
+            self.user, self.purpose.get(), t and t["template_id"], start, end, bench_id, self.rows),
+            ok, fail, owner=self)
+
+
+# ---------------------------------------------------------------------
+# Lab Sessions — INSTRUCTOR: create a session from an experiment template (FR-03, FR-06)
+# ---------------------------------------------------------------------
+class InstructorSessionsPage(StepPage):
+    tab = "sessions"
+    window_title = "Lab Sessions"
+
+    def build(self, template: Optional[dict] = None, message: Optional[tuple] = None, **_):
+        self.header("Lab Sessions")
+        if message:
+            self.toast(*message)
+        self.form, self.side = self.two_panels(right_width=330)
+        self.wanted_template = template
+        self.selected: set[int] = set()
+        self.busy_ids: set[int] = set()
+        self.materials: list[dict] = []
+        text(self.form, "Create a lab session", 20, bold=True).pack(anchor="w", padx=26, pady=(18, 6))
+        self.body = ctk.CTkFrame(self.form, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=26, pady=(0, 18))
+        text(self.body, "Loading…", 13, color=MUTED).pack(anchor="w")
+        logic = self.app.reservations
+        self.app.run_task(lambda: (logic.templates(), logic.all_benches(), logic.instructor_sessions(self.user)),
+                          self._loaded, self.failed, owner=self)
+
+    def _loaded(self, data) -> None:
+        templates, benches, sessions = data
+        self.templates = {t["name"]: t for t in templates}
+        self.benches = benches
+        for w in self.body.winfo_children():
+            w.destroy()
+        b = self.body
+        b.grid_columnconfigure((0, 1, 2), weight=1, uniform="is")
+        field_title(b, "Experiment template").grid(row=0, column=0, sticky="w")
+        self.template = pill_menu(b, list(self.templates) or ["(no templates)"],
+                                  command=lambda _v: self._template_changed())
+        self.template.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 12))
+        outline_button(b, "Browse templates ›", lambda: self.go("templates"), color=MOSS).grid(
+            row=1, column=2, sticky="ew", padx=(16, 0), pady=(4, 12))
+        start, end = default_slot()
+        if self.wanted_template:
+            start = self.wanted_template.get("start") or start
+            end = self.wanted_template.get("end") or end
+            if self.wanted_template.get("name") in self.templates:
+                self.template.set(self.wanted_template["name"])
+        for col, title in enumerate(("Date", "Start", "End")):
+            field_title(b, title).grid(row=2, column=col, sticky="w", padx=(16 if col else 0, 0))
+        self.date = icon_entry(b, "calendar", f"{local(start):%d/%m/%Y}", "DD/MM/YYYY", self._time_changed)
+        self.start = icon_entry(b, "clock", f"{local(start):%H:%M}", "10:00", self._time_changed)
+        self.end = icon_entry(b, "clock", f"{local(end):%H:%M}", "12:00", self._time_changed)
+        for col, e in enumerate((self.date, self.start, self.end)):
+            e.grid(row=3, column=col, sticky="ew", padx=(16 if col else 0, 0), pady=(4, 12))
+        for col, title in enumerate(("Room", "Target group", "Class year")):
+            field_title(b, title).grid(row=4, column=col, sticky="w", padx=(16 if col else 0, 0))
+        self.room = pill_menu(b, ROOMS)
+        self.room.grid(row=5, column=0, sticky="ew", pady=(4, 14))
+        self.group = PillEntry(b, "e.g. Chemistry 2nd year, Fall")
+        self.group.grid(row=5, column=1, sticky="ew", padx=(16, 0), pady=(4, 14))
+        self.year = Segment(b, ["All", "1", "2", "3", "4"], command=lambda _v: self._update_note())
+        for button in self.year.buttons.values():
+            button.configure(width=20)
+            button.pack_configure(padx=1)
+        self.year.grid(row=5, column=2, sticky="ew", padx=(16, 0), pady=(4, 14))
+
+        lower = ctk.CTkFrame(b, fg_color="transparent")
+        lower.grid(row=6, column=0, columnspan=3, sticky="ew")
+        lower.grid_columnconfigure(0, minsize=430)
+        lower.grid_columnconfigure(1, weight=1)
+        left = ctk.CTkFrame(lower, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nw", padx=(0, 16))
+        self.bench_title = field_title(left, "Lab benches for students", "0 selected")
+        self.bench_title.pack(anchor="w")
+        self.bench_row = ctk.CTkFrame(left, fg_color="transparent")
+        self.bench_row.pack(anchor="w", pady=(6, 2))
+        self.bench_note = text(left, "", 12, color=MUTED, wraplength=380)
+        self.bench_note.pack(anchor="w")
+        right = ctk.CTkFrame(lower, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="new")
+        text(right, "Materials per student (template)", 14, bold=True).pack(anchor="w")
+        self.mat_box = ctk.CTkFrame(right, fg_color="transparent")
+        self.mat_box.pack(fill="x", pady=(4, 0))
+
+        bottom = ctk.CTkFrame(b, fg_color="transparent")
+        bottom.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        self.create_btn = green_button(bottom, "Create session", self._create, width=150)
+        self.create_btn.pack(side="right")
+        outline_button(bottom, "Cancel", lambda: self.go("home"), width=100).pack(side="right", padx=10)
+        self.note = text(bottom, "", 12, color=MUTED, wraplength=430)
+        self.note.pack(side="left")
+        self.msg = MessageBox(b)
+
+        # right panel: preview + my next sessions
+        text(self.side, "Preview", 16, bold=True).pack(anchor="w", padx=22, pady=(18, 0))
+        text(self.side, "How students will see the card", 12, color=MUTED).pack(anchor="w", padx=22)
+        self.preview = ctk.CTkFrame(self.side, fg_color="transparent")
+        self.preview.pack(anchor="w", padx=22, pady=(10, 0))
+        text(self.side, "My next sessions", 16, bold=True).pack(anchor="w", padx=22, pady=(18, 4))
+        now = datetime.now().astimezone()
+        upcoming = [s for s in sessions if s["end_time"] > now][:4]
+        for s in upcoming:
+            text(self.side, f"{fmt_day(s['start_time'])} {local(s['start_time']):%H:%M} · {s['experiment']}",
+                 12, color=MUTED, wraplength=290).pack(anchor="w", padx=22, pady=1)
+        if not upcoming:
+            text(self.side, "No sessions planned yet.", 12, color=MUTED).pack(anchor="w", padx=22)
+        self.year.set("All")
+        self._template_changed()
+        self._time_changed()
+
+    def _period(self):
+        try:
+            return parse_period(self.date.get(), self.start.get(), self.end.get())
+        except AppError:
+            return None
+
+    def _template_changed(self) -> None:
+        t = self.templates.get(self.template.get())
+        if t is None:
+            return
+
+        def done(materials: list[dict]) -> None:
+            self.materials = materials
+            for w in self.mat_box.winfo_children():
+                w.destroy()
+            for m in materials:
+                if is_bench(m["name"]):
+                    continue
+                r = ctk.CTkFrame(self.mat_box, fg_color="transparent", height=34)
+                r.pack(fill="x")
+                r.pack_propagate(False)
+                ok = m["status"] == "ACTIVE"
+                ctk.CTkLabel(r, text="", image=icon("check" if ok else "close", MOSS if ok else CORAL, 13),
+                             width=18).pack(side="right", padx=(10, 8))
+                text(r, fmt_qty(m["qty"], m["unit"]), 13).pack(side="right")
+                kind = " (device, 1 per session)" if m["category"] == "DEVICE" else ""
+                text(r, short(m["name"], 26) + kind, 13).pack(side="left", padx=10)
+                ctk.CTkFrame(self.mat_box, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
+            self._update_preview()
+        self.app.run_task(lambda: self.app.reservations.template_materials(t["template_id"]),
+                          done, self.failed, owner=self)
+
+    def _time_changed(self) -> None:
+        period = self._period()
+        if period is None:
+            self.bench_note.configure(text="Enter a date (DD/MM/YYYY) and times (HH:MM) to see free benches.")
+            return
+
+        def done(free: list[dict]) -> None:
+            free_ids = {f["asset_id"] for f in free}
+            self.busy_ids = {b["asset_id"] for b in self.benches} - free_ids
+            if not self.selected:                    # first time: select every free bench
+                self.selected = set(free_ids)
+            self.selected -= self.busy_ids
+            self._paint_benches()
+        self.app.run_task(lambda: self.app.reservations.free_benches(*period), done, self.failed, owner=self)
+
+    def _paint_benches(self) -> None:
+        for w in self.bench_row.winfo_children():
+            w.destroy()
+        for i, b in enumerate(self.benches):
+            aid = b["asset_id"]
+            state = "busy" if aid in self.busy_ids else ("selected" if aid in self.selected else "free")
+            cmd = None if state == "busy" else (lambda a=aid: self._toggle(a))
+            bench_tile(self.bench_row, b["name"], state, cmd, width=64).grid(row=i // 6, column=i % 6,
+                                                                              padx=(0, 6), pady=(0, 6))
+        n = len(self.selected)
+        self.bench_title.winfo_children()[1].configure(text=f" · {n} selected = {n} place{'s' if n != 1 else ''}")
+        busy = [b["name"].replace("Lab ", "") for b in self.benches if b["asset_id"] in self.busy_ids]
+        self.bench_note.configure(text=(f"{', '.join(busy)} {'is' if len(busy) == 1 else 'are'} booked by "
+                                        "someone else at this time.") if busy else
+                                  "Click a bench to add it to or remove it from the session.")
+        self._update_preview()
+
+    def _toggle(self, asset_id: int) -> None:
+        self.selected.symmetric_difference_update({asset_id})
+        self._paint_benches()
+
+    def _update_note(self) -> None:
+        y = self.year.get()
+        who = "Undergraduates of every class year" if y == "All" else f"Undergraduates of class year {y}"
+        self.note.configure(text=f"{who} will see this session and can ask to join.")
+
+    def _update_preview(self) -> None:
+        self._update_note()
+        for w in self.preview.winfo_children():
+            w.destroy()
+        name = self.template.get()
+        period = self._period()
+        sub = fmt_when(*period) if period else "Date / time"
+        card = HomeCard(self.preview, name, sub, size="grid", star=(False, lambda: False))
+        card.line(short(name, card.chars), 10, bold=True)
+        card.line(short(self.user["full_name"], card.chars + 4), 10, color=MUTED)
+        n = len(self.selected)
+        card.benches(0, n)
+        mats = [(m["name"], fmt_qty(m["qty"], m["unit"])) for m in self.materials
+                if m["category"] != "DEVICE"]
+        card.materials(mats, 2)
+        card.finish((f"{n} bench{'es' if n != 1 else ''} free", MOSS if n else CORAL),
+                    [("Join", lambda: None, False)])
+        card.pack()
+
+    def _create(self) -> None:
+        self.msg.hide()
+        try:
+            start, end = parse_period(self.date.get(), self.start.get(), self.end.get())
+        except AppError as exc:
+            self.msg.show(str(exc), "error")
+            return
+        t = self.templates.get(self.template.get())
+        year = None if self.year.get() == "All" else int(self.year.get())
+        benches = sorted(self.selected)
+        self.create_btn.configure(state="disabled", text="Creating…")
+
+        def ok(_r) -> None:
+            self.app.invalidate_home()
+            self.app.show_tab("sessions", message=(
+                f"Lab session created: {t['name']} · {fmt_when(start, end)} · {len(benches)} benches. "
+                "Students can now see it and ask to join.", "success"))
+
+        def fail(exc: Exception) -> None:
+            self.create_btn.configure(state="normal", text="Create session")
+            self.msg.show(str(exc), "error")
+        self.app.run_task(lambda: self.app.reservations.create_session(
+            self.user, t and t["template_id"], start, end, self.room.get(), self.group.get(), year, benches),
+            ok, fail, owner=self)
+
+
+# ---------------------------------------------------------------------
+# Approvals — INSTRUCTOR: join requests per lab session, Approve all, attendance list (FR-06)
+# ---------------------------------------------------------------------
+class ApprovalsPage(StepPage):
+    tab = "approvals"
+    window_title = "Approvals"
+
+    def build(self, session_id: Optional[int] = None, reservation_id: Optional[int] = None,
+              message: Optional[tuple] = None, **_):
+        self.header("Approvals")
+        if message:
+            self.toast(*message)
+        self.want, self.want_reservation = session_id, reservation_id
+        self.left, self.right = self.two_panels(left_width=340)
+        self.chips = ChipTabs(self.left, [("waiting", "Waiting"), ("all", "All sessions")], self._filter, "waiting")
+        self.chips.pack(anchor="w", padx=18, pady=(16, 10))
+        self.rows = ctk.CTkFrame(self.left, fg_color="transparent")
+        self.rows.pack(fill="both", expand=True)
+        self.detail = ctk.CTkFrame(self.right, fg_color="transparent")
+        self.detail.pack(fill="both", expand=True, padx=26, pady=20)
+        text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
+        self.selected: Optional[dict] = None
+        self.app.run_task(lambda: self.app.reservations.approvals_overview(self.user), self._loaded,
+                          self.failed, owner=self)
+
+    def _loaded(self, sessions: list[dict]) -> None:
+        self.sessions = sessions
+        pick = next((s for s in sessions if s["session_id"] == self.want
+                     or (self.want_reservation and self.want_reservation in s["pending_ids"])), None)
+        waiting = [s for s in sessions if s["pending"]]
+        pick = pick or next(iter(waiting), None) or next(iter(sessions), None)
+        self.chips.select("waiting" if pick is not None and pick["pending"] else "all")
+        self.selected = pick
+        self._filter(self.chips.active)
+        if pick:
+            self._select(pick)
+        else:
+            for w in self.detail.winfo_children():
+                w.destroy()
+            text(self.detail, "You have no lab sessions yet. Create one in Lab Sessions.", 14,
+                 color=MUTED).pack(anchor="w")
+
+    def _filter(self, key: str) -> None:
+        for w in self.rows.winfo_children():
+            w.destroy()
+        shown = [s for s in self.sessions if s["pending"]] if key == "waiting" else self.sessions
+        self.row_widgets = {}
+        for s in shown:
+            row = ctk.CTkFrame(self.rows, fg_color=WHITE, corner_radius=0, height=74, cursor="hand2")
+            row.pack(fill="x", padx=1)
+            row.pack_propagate(False)
+            bar = ctk.CTkFrame(row, fg_color=MOSS, width=4, corner_radius=0)
+            count_badge(row, s["pending"]).pack(side="right", padx=16)
+            names = ctk.CTkFrame(row, fg_color="transparent")
+            names.pack(side="left", padx=(18, 4), pady=12)
+            text(names, short(s["experiment"], 30), 15, bold=True, height=22).pack(anchor="w")
+            text(names, f"{when_range(s)} · {short_room(s.get('room'))}".strip(" ·"), 13, color=MUTED,
+                 height=18).pack(anchor="w")
+            ctk.CTkFrame(self.rows, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x", padx=1)
+            bind_all(row, "<Button-1>", lambda _e, s=s: self._select(s))
+            self.row_widgets[s["session_id"]] = (row, bar, names)
+        if not shown:
+            text(self.rows, "No requests are waiting. 🎉" if key == "waiting" else "No sessions.", 13,
+                 color=MUTED).pack(anchor="w", padx=20, pady=10)
+        self._paint_rows()
+
+    def _paint_rows(self) -> None:
+        for sid, (row, bar, names) in self.row_widgets.items():
+            on = self.selected is not None and sid == self.selected["session_id"]
+            row.configure(fg_color=LGREEN if on else WHITE)
+            if on:
+                bar.pack(side="left", fill="y", before=names)
+            else:
+                bar.pack_forget()
+
+    def _select(self, s: dict) -> None:
+        self.selected = s
+        self._paint_rows()
+        for w in self.detail.winfo_children():
+            w.destroy()
+        text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
+        self.app.run_task(lambda: self.app.reservations.session_roster(s["session_id"]),
+                          lambda r: self._show(s, r), self.failed, owner=self)
+
+    def _show(self, s: dict, roster: dict) -> None:
+        if self.selected is not s:
+            return
+        for w in self.detail.winfo_children():
+            w.destroy()
+        self.roster = roster
+        members = roster["members"]
+        pending = [m for m in members if m["status"] == "PENDING_APPROVAL"]
+        approved = [m for m in members if m["status"] != "PENDING_APPROVAL"]
+        text(self.detail, s["experiment"], 21, bold=True).pack(anchor="w")
+        info = " · ".join(x for x in (when_range(s), s.get("room"), s.get("target_group")) if x)
+        text(self.detail, info, 13, color=MUTED).pack(anchor="w")
+
+        bar = ctk.CTkFrame(self.detail, fg_color="transparent")
+        bar.pack(fill="x", pady=(14, 10))
+        free = roster["free_benches"]
+        for label, color in ((f"{len(pending)} waiting", AMBER), (f"{len(approved)} approved", MOSS),
+                             (f"{free} bench{'es' if free != 1 else ''} free", SKY)):
+            tag_chip(bar, label, color).pack(side="left", padx=(0, 8))
+        self.approve_btn = green_button(bar, "Approve all", self._approve_checked, width=150)
+        self.approve_btn.pack(side="right")
+        outline_button(bar, " Attendance list", lambda: self._attendance(s), image=icon("print", TEXT, 16),
+                       width=160).pack(side="right", padx=10)
+
+        table = ctk.CTkFrame(self.detail, fg_color="transparent")
+        table.pack(fill="x")
+        table.grid_columnconfigure(3, weight=1)
+        for col, title in enumerate(("", "Student", "Student no", "E-mail", "Bench", "")):
+            text(table, title, 13, bold=True, color=MUTED).grid(row=0, column=col, sticky="w", padx=(0, 14),
+                                                               pady=(0, 6))
+        ctk.CTkFrame(table, fg_color=BORDER, height=1, corner_radius=0).grid(row=1, column=0, columnspan=6,
+                                                                            sticky="ew")
+        self.checks: dict[int, ctk.CTkCheckBox] = {}
+        for i, m in enumerate(members):
+            r = 2 + i * 2
+            if m["status"] == "PENDING_APPROVAL":
+                cb = ctk.CTkCheckBox(table, text="", width=24, checkbox_width=20, checkbox_height=20,
+                                     corner_radius=5, border_width=2, fg_color=SKY, hover_color=SKY,
+                                     command=self._count)
+                cb.select()
+                self.checks[m["reservation_id"]] = cb
+            else:
+                cb = ctk.CTkCheckBox(table, text="", width=24, checkbox_width=20, checkbox_height=20,
+                                     corner_radius=5, border_width=2, state="disabled")
+            cb.grid(row=r, column=0, sticky="w", padx=(10, 6), pady=10)
+            who = ctk.CTkFrame(table, fg_color="transparent")
+            who.grid(row=r, column=1, sticky="w", padx=(0, 14))
+            av = ctk.CTkFrame(who, fg_color=tint(SKY, 0.3, WHITE), corner_radius=15, width=30, height=30)
+            av.pack(side="left")
+            av.pack_propagate(False)
+            ctk.CTkLabel(av, text=initials(m["full_name"]), font=font(10, bold=True), text_color="#1F6E96").place(
+                relx=0.5, rely=0.5, anchor="center")
+            text(who, short(m["full_name"], 20), 14, bold=True).pack(side="left", padx=(8, 0))
+            text(table, m["school_no"] or "", 14).grid(row=r, column=2, sticky="w", padx=(0, 14))
+            text(table, short(m["email"], 30), 12, color=MUTED).grid(row=r, column=3, sticky="w", padx=(0, 14))
+            text(table, (m["bench"] or "—").replace("Lab ", ""), 14).grid(row=r, column=4, sticky="w",
+                                                                         padx=(0, 14))
+            act = ctk.CTkFrame(table, fg_color="transparent")
+            act.grid(row=r, column=5, sticky="e", padx=(0, 6))
+            if m["status"] == "PENDING_APPROVAL":
+                small_button(act, "Reject", lambda m=m: self._decide([m], False), outline=True, width=80).pack(
+                    side="left", padx=(0, 6))
+                small_button(act, "Approve", lambda m=m: self._decide([m], True), width=90).pack(side="left")
+                for b in act.winfo_children():
+                    b.configure(height=32, corner_radius=16, font=font(13, bold=True))
+            else:
+                label, color = RES_STATUS.get(m["status"], (m["status"], MUTED))
+                tag_chip(act, label, color).pack(side="left")
+            ctk.CTkFrame(table, fg_color=FIELD, height=1, corner_radius=0).grid(row=r + 1, column=0, columnspan=6,
+                                                                               sticky="ew")
+        if not members:
+            text(table, "No student has asked to join this session yet.", 13, color=MUTED).grid(
+                row=2, column=0, columnspan=6, sticky="w", padx=10, pady=12)
+        text(self.detail, "Approving checks the bench and the stock again (BR-06). The student gets an Inbox "
+                          "message and a reminder 1 hour before.", 12, color=MUTED, wraplength=640).pack(
+            anchor="w", pady=(12, 0))
+        self._count()
+
+    def _count(self) -> None:
+        n = sum(1 for cb in self.checks.values() if cb.get())
+        everyone = n == len(self.checks)
+        self.approve_btn.configure(text=f"Approve {'all ' if everyone else ''}({n})" if n else "Approve all",
+                                   state="normal" if n else "disabled", fg_color=MOSS if n else "#A9C29C")
+
+    def _approve_checked(self) -> None:
+        ids = [rid for rid, cb in self.checks.items() if cb.get()]
+        members = [m for m in self.roster["members"] if m["reservation_id"] in ids]
+        self._decide(members, True)
+
+    def _decide(self, members: list[dict], approve: bool) -> None:
+        s = self.selected
+        ids = [m["reservation_id"] for m in members]
+        logic = self.app.reservations
+        work = (lambda: logic.approve_many(self.user, ids)) if approve else \
+            (lambda: self.app.home_service.reject(self.user, ids[0]))
+        if len(members) == 1:
+            done_text = f"{members[0]['full_name']}'s request was {'approved' if approve else 'rejected'}."
+        else:
+            done_text = f"{len(members)} requests were approved for {s['experiment']}."
+        self.approve_btn.configure(state="disabled")
+
+        def ok(_r) -> None:
+            self.app.invalidate_home()
+            self.app.refresh_badges()
+            self.app.show_tab("approvals", session_id=s["session_id"], message=(done_text, "success"))
+        self.app.run_task(work, ok, lambda e: (self.failed(e), self._count()), owner=self)
+
+    def _attendance(self, s: dict) -> None:
+        """Printable attendance list (yoklama): opens in the browser -> Print / Save as PDF."""
+        html = self.app.reservations.attendance_html(s, self.roster["members"])
+        path = Path(tempfile.gettempdir()) / f"attendance_session_{s['session_id']}.html"
+        try:
+            path.write_text(html, encoding="utf-8")
+            webbrowser.open(path.as_uri())
+            self.toast(f"Attendance list opened in your browser ({path.name}). Use Print / Save as PDF.", "info")
+        except OSError as exc:
+            self.failed(exc)
+
+
+# ---------------------------------------------------------------------
+# Inbox — Gmail style: message list on the left, the open message on the right
+# ---------------------------------------------------------------------
+INBOX_TYPES = {   # type -> (pill text, colour, chip)
+    "SESSION_REMINDER": ("Reminder", AMBER, "reminders"),
+    "REGISTRATION_CONFIRMED": ("Approved", MOSS, "approvals"),
+    "REQUEST_REJECTED": ("Rejected", CORAL, "approvals"),
+    "REQUEST_RECEIVED": ("Request", SKY, "approvals"),
+    "JOIN_REQUEST": ("New request", PINK, "approvals"),
+}
+
+
+class InboxPage(StepPage):
+    """In-app e-mails (notifications from database.py v2.3)."""
+    tab = "inbox"
+    window_title = "Inbox"
+
+    def build(self, **_):
+        self.header("Inbox")
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", pady=(4, 12))
+        search = ctk.CTkFrame(bar, fg_color=WHITE, corner_radius=18, border_width=1, border_color=BORDER,
+                              width=340, height=36)
+        search.pack(side="left", padx=(0, 14))
+        search.pack_propagate(False)
+        ctk.CTkLabel(search, text="", image=icon("search", MUTED, 15)).pack(side="left", padx=(14, 4))
+        self.search = ctk.CTkEntry(search, placeholder_text="Search messages", border_width=0, fg_color=WHITE,
+                                   text_color=TEXT, placeholder_text_color="#8A8A8A", font=font(13), height=28)
+        self.search.pack(side="left", fill="x", expand=True, padx=(0, 14))
+        self.search.bind("<KeyRelease>", lambda _e: self._fill())
+        self.chips = ChipTabs(bar, [("all", "All"), ("unread", "Unread"), ("reminders", "Reminders"),
+                                    ("approvals", "Approvals")], lambda _k: self._fill(), "all")
+        self.chips.pack(side="left")
+        link(bar, "Mark all as read", self._mark_all, size=13, underline=False).pack(side="right")
+
+        box = panel(self)
+        box.pack(fill="both", expand=True)
+        box.grid_columnconfigure(2, weight=1)
+        box.grid_rowconfigure(0, weight=1, minsize=520)
+        self.list = ctk.CTkFrame(box, fg_color="transparent", width=390)
+        self.list.grid(row=0, column=0, sticky="nsw", pady=12)
+        self.list.pack_propagate(False)
+        ctk.CTkFrame(box, fg_color=BORDER, width=1, corner_radius=0).grid(row=0, column=1, sticky="ns")
+        self.reader = ctk.CTkFrame(box, fg_color="transparent")
+        self.reader.grid(row=0, column=2, sticky="nsew", padx=30, pady=24)
+        self.messages: list[dict] = []
+        self.open_id: Optional[int] = None
+        text(self.list, "Loading…", 13, color=MUTED).pack(anchor="w", padx=20)
+        self.app.run_task(lambda: self.app.home_service.inbox(self.user), self._loaded, self.failed, owner=self)
+
+    def _loaded(self, messages: list[dict]) -> None:
+        self.messages = messages
+        self._fill()
+        first = next(iter(messages), None)
+        if first:
+            self._open(first)
+        else:
+            text(self.reader, "Your inbox is empty.", 14, color=MUTED).pack(anchor="w")
+            if self.user["role"] == "GRAD":
+                text(self.reader, "Messages are sent for lab-session requests. Graduate bookings are approved "
+                                  "at once, so they do not send messages yet.", 12, color=MUTED,
+                     wraplength=420).pack(anchor="w", pady=(6, 0))
+
+    def _fill(self) -> None:
+        for w in self.list.winfo_children():
+            w.destroy()
+        unread = sum(1 for m in self.messages if not m["is_read"])
+        self.chips.rename("unread", f"Unread · {unread}" if unread else "Unread")
+        words = self.search.get().lower().split()
+        key = self.chips.active
+        shown = []
+        for m in self.messages:
+            if any(w not in f"{m['title']} {m['body']}".lower() for w in words):
+                continue
+            if key == "unread" and m["is_read"]:
+                continue
+            if key in ("reminders", "approvals") and INBOX_TYPES.get(m["type"], ("", "", ""))[2] != key:
+                continue
+            shown.append(m)
+        self.row_widgets = {}
+        for m in shown[:40]:
+            self._row(m)
+        if not shown:
+            text(self.list, "No messages here.", 13, color=MUTED).pack(anchor="w", padx=20, pady=8)
+
+    def _row(self, m: dict) -> None:
+        on = m["notification_id"] == self.open_id
+        row = ctk.CTkFrame(self.list, fg_color=LGREEN if on else WHITE, corner_radius=0, height=86,
+                           cursor="hand2")
+        row.pack(fill="x")
+        row.pack_propagate(False)
+        if on:
+            ctk.CTkFrame(row, fg_color=MOSS, width=4, corner_radius=0).pack(side="left", fill="y")
+        dot = ctk.CTkFrame(row, fg_color="transparent", width=22)
+        dot.pack(side="left", fill="y", padx=(12, 0))
+        if not m["is_read"]:
+            ctk.CTkLabel(dot, text="", image=icon("dot", SKY, 10), width=14).pack(pady=(14, 0))
+        inner = ctk.CTkFrame(row, fg_color="transparent")
+        inner.pack(side="left", fill="both", expand=True, padx=(4, 18), pady=10)
+        bold = not m["is_read"]
+        top = ctk.CTkFrame(inner, fg_color="transparent")
+        top.pack(fill="x")
+        text(top, "Smart Lab", 14, bold=bold, height=20).pack(side="left")
+        when = local(m["deliver_at"])
+        stamp = f"{when:%H:%M}" if fmt_day(when) == "Today" else when.strftime("%a %d/%m")
+        text(top, stamp, 12, bold=bold, color=TEXT if bold else MUTED, height=20).pack(side="right")
+        text(inner, short(m["title"], 44), 14, bold=bold, height=20).pack(anchor="w")
+        preview = " ".join(line for line in m["body"].split("\n")[1:] if line.strip())
+        text(inner, short(preview, 54), 12, color=MUTED, height=18).pack(anchor="w")
+        ctk.CTkFrame(self.list, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
+        bind_all(row, "<Button-1>", lambda _e: self._open(m))
+
+    def _open(self, m: dict) -> None:
+        self.open_id = m["notification_id"]
+        if not m["is_read"]:
+            m["is_read"] = True
+            self.app.run_task(lambda: self.app.home_service.mark_read(self.user, m["notification_id"]),
+                              lambda _r: self.app.refresh_badges(), lambda _e: None)
+        self._fill()
+        for w in self.reader.winfo_children():
+            w.destroy()
+        r = self.reader
+        top = ctk.CTkFrame(r, fg_color="transparent")
+        top.pack(fill="x")
+        label, color, _chip = INBOX_TYPES.get(m["type"], (m["type"].title(), MUTED, ""))
+        tag_chip(top, label, color).pack(side="right", anchor="n")
+        text(top, m["title"], 20, bold=True, wraplength=560).pack(side="left")
+        sender = ctk.CTkFrame(r, fg_color="transparent")
+        sender.pack(fill="x", pady=(16, 0))
+        av = ctk.CTkFrame(sender, fg_color=LGREEN, corner_radius=20, width=40, height=40)
+        av.pack(side="left")
+        av.pack_propagate(False)
+        ctk.CTkLabel(av, text="", image=icon("flask", MOSS, 20)).place(relx=0.5, rely=0.5, anchor="center")
+        names = ctk.CTkFrame(sender, fg_color="transparent")
+        names.pack(side="left", padx=10)
+        line = ctk.CTkFrame(names, fg_color="transparent")
+        line.pack(anchor="w")
+        text(line, "Smart Lab", 14, bold=True).pack(side="left")
+        text(line, "  <no-reply@smartlab>", 12, color=MUTED).pack(side="left")
+        text(names, f"To: {m.get('recipient_email') or ''}", 12, color=MUTED).pack(anchor="w")
+        when = local(m["deliver_at"])
+        text(sender, f"{when:%a %d/%m/%Y · %H:%M}", 12, color=MUTED).pack(side="right")
+        ctk.CTkFrame(r, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", pady=16)
+        for para in m["body"].split("\n"):
+            head, sep, rest = para.partition(": ")
+            if sep and len(head) < 16 and head[:1].isupper():         # "Room: Chemistry Lab A"
+                p = ctk.CTkFrame(r, fg_color="transparent")
+                p.pack(anchor="w")
+                text(p, head + ":", 14, bold=True).pack(side="left")
+                text(p, " " + rest, 14).pack(side="left")
+            elif para:
+                text(r, para, 14, wraplength=600).pack(anchor="w")
+            else:
+                ctk.CTkFrame(r, fg_color="transparent", height=12).pack()
+        buttons = ctk.CTkFrame(r, fg_color="transparent")
+        buttons.pack(anchor="w", pady=(18, 0))
+        role = self.user["role"]
+        if m.get("reservation_id") and role == "UNDERGRAD":
+            green_button(buttons, "Open in Lab Sessions",
+                         lambda: self.go("sessions", reservation_id=m["reservation_id"]), width=180).pack(side="left")
+        elif m.get("reservation_id") and role == "INSTRUCTOR":
+            green_button(buttons, "Open in Approvals",
+                         lambda: self.go("approvals", reservation_id=m["reservation_id"]), width=170).pack(side="left")
+
+    def _mark_all(self) -> None:
+        def done(_r) -> None:
+            for m in self.messages:
+                m["is_read"] = True
+            self._fill()
+            self.app.refresh_badges()
+        self.app.run_task(lambda: self.app.home_service.mark_all_read(self.user), done, self.failed, owner=self)
+
+
+# =====================================================================
+# 9d) SMALL POP-UP WINDOWS  (restock, confirm)
 # =====================================================================
 class Dialog(ctk.CTkToplevel):
     """White pop-up in the middle of the app window. Fill self.body; buttons at the bottom."""
@@ -2123,50 +3411,6 @@ class ConfirmDialog(Dialog):
             self.destroy()
             on_ok()
         self.add_buttons(ok_text, ok)
-
-
-class JoinDialog(Dialog):
-    """FR-06: the student confirms name + e-mail, gets the first free bench, request -> PENDING_APPROVAL."""
-
-    def __init__(self, app, session: dict, on_done: Callable):
-        super().__init__(app, "Join lab session")
-        self.session, self.on_done = session, on_done
-        s = session
-        info = ctk.CTkFrame(self.body, fg_color=FIELD, corner_radius=8)
-        info.pack(fill="x", pady=(0, 10))
-        for text, bold in ((s["experiment"], True), (fmt_when(s["start_time"], s["end_time"]), False),
-                           (f"{s['instructor']} · {s.get('room') or ''}".strip(" ·"), False),
-                           (s.get("target_group") or "", False)):
-            if text:
-                ctk.CTkLabel(info, text=text, font=font(13, bold=bold), text_color=TEXT if bold else MUTED,
-                             anchor="w").pack(fill="x", padx=12, pady=(6 if bold else 0, 0))
-        ctk.CTkLabel(info, text=f"{s['free_benches']} of {s['total_benches']} benches free",
-                     font=font(12), text_color=MOSS, anchor="w").pack(fill="x", padx=12, pady=(0, 8))
-        ctk.CTkLabel(self.body, text="Confirm who you are", font=font(13, bold=True),
-                     text_color=TEXT).pack(anchor="w")
-        self.name = PillEntry(self.body, "Full name, e.g. Ayşe Yılmaz")
-        self.name.pack(fill="x", pady=(6, 8))
-        self.email = PillEntry(self.body, "University e-mail", on_enter=self.submit)
-        self.email.pack(fill="x")
-        ctk.CTkLabel(self.body, text="You get the first free bench. Your instructor approves the request.",
-                     font=font(12), text_color=MUTED, wraplength=390, justify="left").pack(anchor="w", pady=(8, 0))
-        self.ok = self.add_buttons("Send request", self.submit)
-
-    def submit(self) -> None:
-        self.ok.configure(state="disabled", text="Sending…")
-        self.app.run_task(lambda: self.app.home_service.join_session(
-            self.app.current_user, self.session["session_id"], self.name.get(), self.email.get()),
-            self._ok, self._fail)
-
-    def _ok(self, result: dict) -> None:
-        self.destroy()
-        self.on_done(result)
-
-    def _fail(self, exc: Exception) -> None:
-        if self.winfo_exists():
-            self.ok.configure(state="normal", text="Send request")
-            self.msg.show(str(exc), "error")
-            self._center(440)
 
 
 class RestockDialog(Dialog):
@@ -2265,13 +3509,16 @@ class MenuRail(ctk.CTkFrame):
 class SmartLabApp(ctk.CTk):
     PAGES = {"start": StartPage, "signin": SignInPage, "signup": SignUpPage,
              "reset": ResetPage, "help": HelpPage,
-             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page}
+             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page,
+             "student_sessions": StudentSessionsPage, "instructor_sessions": InstructorSessionsPage,
+             "bookings": BookingPage, "approvals": ApprovalsPage}
 
     def __init__(self, auth: Optional[AuthService] = None):
         ctk.set_appearance_mode("light")
         super().__init__(fg_color=BG)
         self.auth = auth or AuthService()                  # business layer (models_patterns.py)
         self.home_service = HomeService(self.auth)
+        self.reservations = ReservationService(self.auth)       # step 7 forms
         self.menu_rail: Optional[MenuRail] = None
         self.home_cache: Optional[Page] = None
         self._badge_job = None
@@ -2385,13 +3632,23 @@ class SmartLabApp(ctk.CTk):
         self._badge_job = self.after(30000, self.refresh_badges)
 
     def show_tab(self, key: str, **kwargs) -> None:
-        """Open a tab of the left menu: home | inbox | Member 1 tabs | other keys -> coming-soon page."""
-        if key in ("home", "inbox"):
+        """Open a tab of the left menu: home | inbox | sessions | bookings | approvals |
+        Member 1 tabs | other keys -> coming-soon page."""
+        role = self.current_user["role"] if self.current_user else ""
+        if key in ("home", "inbox", "bookings", "approvals"):
             self.show(key, **kwargs)
+        elif key == "sessions" and role in ("UNDERGRAD", "INSTRUCTOR"):
+            self.show("student_sessions" if role == "UNDERGRAD" else "instructor_sessions", **kwargs)
         elif key in MEMBER1_TABS:
             self.show("member1", tab=key, **kwargs)
         else:
             self.show("tab", tab=key, **kwargs)
+
+    def invalidate_home(self) -> None:
+        """Something changed (new booking, session, approval): Home loads again next time."""
+        if self.home_cache is not None and self.page is not self.home_cache:
+            self.home_cache.destroy()
+            self.home_cache = None
 
     def refresh_badges(self) -> None:
         """Red numbers on the menu (Inbox, Approvals, Stock Alerts, Petitions). Every 30 s."""
