@@ -379,7 +379,7 @@ class ExperimentTemplatesPage(ctk.CTkFrame):
 
             cell = box(self.table)
             cell.grid(row=r * 2, column=0, sticky="w", padx=10, pady=8)
-            thumb = ctk.CTkFrame(cell, width=40, height=40, fg_color=IMAGE_BG, corner_radius=8)
+            thumb = box(cell, width=40, height=40)
             thumb.pack(side="left")
             thumb.pack_propagate(False)
             ctk.CTkLabel(thumb, text="", image=asset_image(m, 40)).place(relx=0.5, rely=0.5, anchor="center")
