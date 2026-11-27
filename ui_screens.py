@@ -1973,7 +1973,7 @@ class HomePage(MenuPage):
         elif s["status"] == "APPROVED":
             tag = (f"{s['pending']} pending", AMBER) if s["pending"] else ("Approved", MOSS)
             if local(s["start_time"]).date() <= datetime.now().astimezone().date():
-                buttons = [("Open session", lambda: self._open_session(s), False)]
+                buttons = [("Open session", lambda: self.go("checkout", session=s), False)]
         else:
             tag = RES_STATUS.get(s["status"], (s["status"], MUTED))
         card.materials(s.get("materials", []), 2 if buttons else 3)
@@ -2065,6 +2065,18 @@ class Member1Page(MenuPage):
             if target:
                 kwargs["on_use_template"] = lambda t, start, end: self.go(
                     target, template={**t, "start": start, "end": end})
+        screen(self, self.user, run_task=self.app.run_task, **kwargs).pack(fill="both", expand=True)
+
+
+class Member3Page(MenuPage):
+    """QR Check-In / Check-Out (UNDERGRAD, GRAD, INSTRUCTOR) and Stock Alerts (LAB_ADMIN).
+    Member 3's file: member3_screens.py. kwargs from Home (reservation=..., session=...) go to the screen."""
+
+    def build(self, tab: str = "checkin", **kwargs):
+        from member3_screens import SCREENS                     # Member 3's file
+        title, screen = SCREENS[(tab, self.user["role"])]
+        self.tab, self.window_title = tab, title
+        self.header(title)
         screen(self, self.user, run_task=self.app.run_task, **kwargs).pack(fill="both", expand=True)
 
 
@@ -3509,7 +3521,7 @@ class MenuRail(ctk.CTkFrame):
 class SmartLabApp(ctk.CTk):
     PAGES = {"start": StartPage, "signin": SignInPage, "signup": SignUpPage,
              "reset": ResetPage, "help": HelpPage,
-             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page,
+             "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page, "member3": Member3Page,
              "student_sessions": StudentSessionsPage, "instructor_sessions": InstructorSessionsPage,
              "bookings": BookingPage, "approvals": ApprovalsPage}
 
@@ -3641,6 +3653,8 @@ class SmartLabApp(ctk.CTk):
             self.show("student_sessions" if role == "UNDERGRAD" else "instructor_sessions", **kwargs)
         elif key in MEMBER1_TABS:
             self.show("member1", tab=key, **kwargs)
+        elif key in ("checkin", "checkout", "alerts"):          # Member 3
+            self.show("member3", tab=key, **kwargs)
         else:
             self.show("tab", tab=key, **kwargs)
 
