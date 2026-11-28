@@ -197,7 +197,6 @@ def save_remembered(role: str, login: Optional[str]) -> None:
 _ICONS: dict = {}
 
 
-
 def icon(name: str, color: str = TEXT, size: int = 20) -> ctk.CTkImage:
     key = (name, color, size)
     if key in _ICONS:
@@ -384,13 +383,13 @@ class PillEntry(ctk.CTkFrame):
 
     def __init__(self, parent, placeholder: str = "", secret: bool = False,
                  on_enter: Optional[Callable] = None):
-        super().__init__(parent, fg_color=FIELD, corner_radius=22, height=44,
-                         border_width=1, border_color=BORDER)
+        super().__init__(parent, fg_color=FIELD, corner_radius=17, height=36,
+                         border_width=1, border_color=FIELD)
         self.secret = secret
         self.entry = ctk.CTkEntry(self, placeholder_text=placeholder, fg_color=FIELD, border_width=0,
-                                  text_color=TEXT, placeholder_text_color="#8A8A8A", height=36,
-                                  font=font(14), show="•" if secret else "")
-        self.entry.pack(side="left", fill="x", expand=True, padx=(18, 4 if secret else 18), pady=4)
+                                  text_color=TEXT, placeholder_text_color="#8A8A8A", height=30,
+                                  font=font(13), show="•" if secret else "")
+        self.entry.pack(side="left", fill="x", expand=True, padx=(14, 4 if secret else 14), pady=3)
         self.eye_btn = None
         if secret:
             self.eye_btn = ctk.CTkButton(self, text="", image=icon("eye", MUTED, 18), width=30, height=28,
@@ -404,7 +403,7 @@ class PillEntry(ctk.CTkFrame):
 
     def _focus(self, on: bool) -> None:
         color = WHITE if on else FIELD
-        self.configure(fg_color=color, border_color=MOSS if on else BORDER)
+        self.configure(fg_color=color, border_color=MOSS if on else FIELD)
         self.entry.configure(fg_color=color)
 
     def _toggle(self) -> None:
@@ -424,20 +423,15 @@ class PillEntry(ctk.CTkFrame):
 class Segment(ctk.CTkFrame):
     """Two-or-more option switch (e.g. Undergraduate / Graduate). Selected = green."""
 
-    def __init__(self, parent, values: list[str], command: Optional[Callable] = None, big: bool = False):
-        # big=True (sign up / reset pages): 54 px tall; normal: 46 px
-        super().__init__(parent, fg_color=FIELD, corner_radius=24 if big else 20, height=54 if big else 46)
+    def __init__(self, parent, values: list[str], command: Optional[Callable] = None):
+        super().__init__(parent, fg_color=FIELD, corner_radius=17, height=36)
         self.command = command
         self.value = values[0]
         self.buttons: dict[str, ctk.CTkButton] = {}
-        for i, v in enumerate(values):
-            b = ctk.CTkButton(self, text=v, height=42 if big else 36, corner_radius=21 if big else 18,
-                              font=font(14 if big else 13, bold=True),
+        for v in values:
+            b = ctk.CTkButton(self, text=v, height=30, corner_radius=15, font=font(13, bold=True),
                               command=lambda v=v: self.set(v, notify=True))
-            # wider gap at the outer ends keeps the buttons inside the rounded corners
-            end = 9 if big else 7
-            b.pack(side="left", fill="x", expand=True, pady=6 if big else 5,
-                   padx=(end if i == 0 else 3, end if i == len(values) - 1 else 3))
+            b.pack(side="left", fill="x", expand=True, padx=4, pady=3)
             self.buttons[v] = b
         self.set(self.value)
 
@@ -445,7 +439,7 @@ class Segment(ctk.CTkFrame):
         self.value = value
         for v, b in self.buttons.items():
             on = v == value
-            b.configure(fg_color=MOSS if on else "transparent", hover_color=MOSS_HOVER if on else FIELD_HOVER,
+            b.configure(fg_color=MOSS if on else FIELD, hover_color=MOSS_HOVER if on else FIELD_HOVER,
                         text_color=WHITE if on else TEXT)
         if notify and self.command:
             self.command(value)
@@ -454,115 +448,22 @@ class Segment(ctk.CTkFrame):
         return self.value
 
 
-_open_popup: Optional[ctk.CTkFrame] = None   # the rounded dropdown list that is open now (only one at a time)
-
-
-def _close_popup(_e=None) -> None:
-    global _open_popup
-    if _open_popup is not None and _open_popup.winfo_exists():
-        _open_popup.destroy()
-    _open_popup = None
-
-
-def _click_outside(e) -> None:
-    """Any click outside the open list closes it."""
-    pop = _open_popup
-    if pop is None or not pop.winfo_exists():
-        return
-    x, y = e.x_root, e.y_root
-    owner = getattr(pop, "owner", None)
-    if owner is not None and owner.winfo_exists() and (
-            owner.winfo_rootx() <= x < owner.winfo_rootx() + owner.winfo_width()
-            and owner.winfo_rooty() <= y < owner.winfo_rooty() + owner.winfo_height()):
-        return   # the menu itself handles its own clicks (open / close)
-    if not (pop.winfo_rootx() <= x < pop.winfo_rootx() + pop.winfo_width()
-            and pop.winfo_rooty() <= y < pop.winfo_rooty() + pop.winfo_height()):
-        _close_popup()
-
-
-class PillMenu(ctk.CTkOptionMenu):
-    """Option menu whose list opens as a white card with rounded corners (not the plain system list)."""
-
-    ROW = 38       # height of one option row
-    MAX_ROWS = 7   # more options than this -> the list scrolls
-
-    def _open_dropdown_menu(self):
-        global _open_popup
-        if _open_popup is not None and _open_popup.winfo_exists() and getattr(_open_popup, "owner", None) is self:
-            _close_popup()   # clicking the menu again closes it
-            return
-        _close_popup()
-        top = self.winfo_toplevel()
-        if not getattr(top, "_pill_binds", False):   # install the close handlers once per window
-            top.bind("<Button-1>", _click_outside, add="+")
-            top.bind("<Escape>", _close_popup, add="+")
-            top.bind("<MouseWheel>", _click_outside, add="+")   # scrolling outside the list closes it
-            top.bind("<Configure>", lambda e: e.widget is top and _close_popup(), add="+")
-            top._pill_binds = True
-
-        values = self.cget("values") or []
-        current = self.get()
-        rows = min(len(values), self.MAX_ROWS)
-        list_h = rows * self.ROW + 12
-        # Windows display scaling (125%, 150%...): CustomTkinter multiplies sizes and place() positions
-        # by this number, so screen pixels are divided by it first
-        k = self._get_widget_scaling()
-        width = self.winfo_width() / k
-
-        pop = ctk.CTkFrame(top, fg_color=WHITE, bg_color=WHITE, corner_radius=18, border_width=1,
-                           border_color=BORDER, width=width, height=list_h)
-        pop.owner = self
-        if len(values) > self.MAX_ROWS:
-            body = ctk.CTkScrollableFrame(pop, fg_color=WHITE, corner_radius=0, height=rows * self.ROW)
-            body.pack(fill="both", expand=True, padx=6, pady=6)
-        else:
-            pop.pack_propagate(False)
-            body = ctk.CTkFrame(pop, fg_color="transparent")
-            body.pack(fill="both", expand=True, padx=6, pady=6)
-
-        def pick(v: str) -> None:
-            _close_popup()
-            self._dropdown_callback(v)   # same as choosing from the normal list (sets value + runs command)
-
-        for v in values:
-            on = v == current
-            b = ctk.CTkButton(body, text=v, anchor="w", height=self.ROW - 4, corner_radius=14,
-                              fg_color=FIELD if on else "transparent", hover_color=FIELD_HOVER if on else FIELD,
-                              text_color=TEXT, font=font(13, bold=on), command=lambda v=v: pick(v))
-            b.pack(fill="x", pady=2)
-            if on:   # green tick on the right of the chosen option
-                tick = ctk.CTkLabel(b, text="", image=icon("check", MOSS, 16), fg_color=FIELD, width=20)
-                tick.place(relx=1.0, x=-14, rely=0.5, anchor="e")
-                tick.bind("<Button-1>", lambda _e, v=v: pick(v))
-
-        # under the menu; above it if there is no room below (all in screen pixels, then / k)
-        x = self.winfo_rootx() - top.winfo_rootx()
-        below = self.winfo_rooty() - top.winfo_rooty() + self.winfo_height() + 6 * k
-        above = self.winfo_rooty() - top.winfo_rooty() - (list_h + 6) * k
-        y = below if below + list_h * k <= top.winfo_height() - 8 * k else above
-        pop.place(x=x / k, y=max(8 * k, y) / k)
-        pop.lift()
-        _open_popup = pop
-
-
 def pill_menu(parent, values: list[str], command: Optional[Callable] = None) -> ctk.CTkOptionMenu:
-    return PillMenu(parent, values=values, command=command, height=44, corner_radius=22,
-                    fg_color=FIELD, button_color=FIELD, button_hover_color=FIELD_HOVER,
-                    text_color=TEXT, font=font(13), dropdown_font=font(13),
-                    dropdown_fg_color=WHITE, dropdown_hover_color=FIELD,
-                    dropdown_text_color=TEXT)
+    return ctk.CTkOptionMenu(parent, values=values, command=command, height=36, corner_radius=17,
+                             fg_color=FIELD, button_color=FIELD, button_hover_color=FIELD_HOVER,
+                             text_color=TEXT, font=font(13), dropdown_font=font(13),
+                             dropdown_fg_color=WHITE, dropdown_hover_color=FIELD,
+                             dropdown_text_color=TEXT)
 
 
 class FieldCard(ctk.CTkFrame):
     """White card with a grip icon and a bold label. Put the input inside with .add()."""
 
-    def __init__(self, parent, label: str, label_icon: str = "grip", big: bool = False):
-        # big=True (Help questions): larger icon and title
+    def __init__(self, parent, label: str, label_icon: str = "grip"):
         super().__init__(parent, fg_color=WHITE, corner_radius=6, border_width=1, border_color=BORDER)
-        ctk.CTkLabel(self, text="", image=icon(label_icon, MOSS if label_icon != "grip" else TEXT, 22 if big else 14),
-                     height=24 if big else 16).pack(anchor="w", padx=12, pady=(12 if big else 10, 0))
-        self.title = ctk.CTkLabel(self, text=label, font=font(16 if big else 14, bold=True), text_color=TEXT,
-                                  height=26 if big else 22)
+        ctk.CTkLabel(self, text="", image=icon(label_icon, MOSS if label_icon != "grip" else TEXT, 14),
+                     height=16).pack(anchor="w", padx=12, pady=(10, 0))
+        self.title = ctk.CTkLabel(self, text=label, font=font(13, bold=True), text_color=TEXT, height=20)
         self.title.pack(anchor="w", padx=12, pady=(2, 6))
 
     def add(self, widget, pady=(0, 12), **pack):
@@ -604,11 +505,10 @@ class MessageBox(ctk.CTkFrame):
             self._visible = False
 
 
-def primary_button(parent, text: str, command: Callable, height: int = 40) -> ctk.CTkButton:
-    """Big green button. Sign in / sign up / reset pages use height=52."""
-    return ctk.CTkButton(parent, text=text, command=command, height=height, corner_radius=height // 2,
+def primary_button(parent, text: str, command: Callable) -> ctk.CTkButton:
+    return ctk.CTkButton(parent, text=text, command=command, height=40, corner_radius=20,
                          fg_color=MOSS, hover_color=MOSS_HOVER, text_color=WHITE,
-                         text_color_disabled="#E8EFE4", font=font(15 if height > 44 else 14, bold=True))
+                         text_color_disabled="#E8EFE4", font=font(14, bold=True))
 
 
 # =====================================================================
@@ -629,8 +529,8 @@ class Page(ctk.CTkFrame):
 
     # ---- top -----------------------------------------------------------
     def crumb(self, text: str, command: Callable) -> None:
-        link(self, f" {text}", command, size=16,
-             image=icon("chev_left", MOSS, 18), underline=False).pack(anchor="w", pady=(0, 6))
+        link(self, f" {text}", command, size=14,
+             image=icon("chev_left", MOSS, 14), underline=False).pack(anchor="w", pady=(0, 2))
 
     def heading(self, title: str, lead: str = "") -> None:
         ctk.CTkLabel(self, text=title, font=font(24, bold=True), text_color=TEXT).pack(anchor="w")
@@ -643,10 +543,10 @@ class Page(ctk.CTkFrame):
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(1, weight=1)
         side = ctk.CTkFrame(body, fg_color=WHITE, corner_radius=18, border_width=1,
-                            border_color=BORDER, width=340)
+                            border_color=BORDER, width=250)
         side.grid(row=0, column=0, sticky="n", padx=(0, 18))
-        side_inner = ctk.CTkFrame(side, fg_color="transparent", width=306)
-        side_inner.pack(padx=17, pady=(14, 18))
+        side_inner = ctk.CTkFrame(side, fg_color="transparent", width=226)
+        side_inner.pack(padx=14, pady=(12, 16))
         form = ctk.CTkFrame(body, fg_color=WHITE, corner_radius=4, border_width=1, border_color=BORDER)
         form.grid(row=0, column=1, sticky="new")
         return side_inner, form
@@ -656,7 +556,7 @@ class Page(ctk.CTkFrame):
         """Section title with a ^ button that folds the rows below it."""
         head = ctk.CTkFrame(parent, fg_color="transparent")
         head.pack(fill="x", pady=(6, 0))
-        ctk.CTkLabel(head, text=title, font=font(15, bold=True), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(head, text=title, font=font(14, bold=True), text_color=TEXT).pack(side="left")
         rows = ctk.CTkFrame(parent, fg_color="transparent")
         arrow = ctk.CTkLabel(head, text="", image=icon("chev_up", TEXT, 12), cursor="hand2")
         arrow.pack(side="right", padx=4)
@@ -684,24 +584,24 @@ class Page(ctk.CTkFrame):
                  badge: Optional[tuple] = None, dot: Optional[str] = None) -> None:
         """Gray row in the left panel. color -> icon in a small tinted square,
         badge=("New", PINK) -> tag on the right, dot=SKY -> small dot on the right."""
-        row = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=8, height=48, width=306)
+        row = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=6, height=40, width=226)
         row.pack(fill="x", pady=4)
         row.pack_propagate(False)
         if color:
-            box = ctk.CTkFrame(row, fg_color=tint(color), corner_radius=7, width=30, height=30)
-            box.pack(side="left", padx=(10, 10))
+            box = ctk.CTkFrame(row, fg_color=tint(color), corner_radius=6, width=26, height=26)
+            box.pack(side="left", padx=(8, 8))
             box.pack_propagate(False)
-            ctk.CTkLabel(box, text="", image=icon(icon_name, color, 18)).place(relx=0.5, rely=0.5, anchor="center")
+            ctk.CTkLabel(box, text="", image=icon(icon_name, color, 16)).place(relx=0.5, rely=0.5, anchor="center")
         else:
-            ctk.CTkLabel(row, text="", image=icon(icon_name, MOSS, 20)).pack(side="left", padx=(14, 10))
+            ctk.CTkLabel(row, text="", image=icon(icon_name, MOSS, 18)).pack(side="left", padx=(12, 8))
         if badge:
             tag_chip(row, *badge, small=True).pack(side="right", padx=6)
         if dot:
             ctk.CTkLabel(row, text="", image=icon("dot", dot, 10)).pack(side="right", padx=12)
         if is_link and command:
-            link(row, text, command, size=14).pack(side="left")
+            link(row, text, command, size=13).pack(side="left")
         else:
-            ctk.CTkLabel(row, text=text, font=font(14, bold=True), text_color=TEXT).pack(side="left")
+            ctk.CTkLabel(row, text=text, font=font(13, bold=True), text_color=TEXT).pack(side="left")
             if command:
                 row.configure(cursor="hand2")
                 bind_all(row, "<Button-1>", lambda _e: command())
@@ -709,21 +609,21 @@ class Page(ctk.CTkFrame):
     def side_note(self, parent, text: str) -> None:
         box = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=6)
         box.pack(fill="x", pady=4)
-        ctk.CTkLabel(box, text=text, font=font(14), text_color=MUTED, wraplength=270,
-                     justify="left").pack(anchor="w", padx=14, pady=12)
+        ctk.CTkLabel(box, text=text, font=font(13), text_color=MUTED, wraplength=200,
+                     justify="left").pack(anchor="w", padx=12, pady=10)
 
     def form_header(self, form, title: str, hello: str, sub: str,
                     tag: Optional[tuple] = None) -> ctk.CTkFrame:
         top = ctk.CTkFrame(form, fg_color="transparent")
-        top.pack(fill="x", padx=16, pady=(14, 12))
-        ctk.CTkLabel(top, text=title, font=font(19, bold=True), text_color=TEXT).pack(side="left")
+        top.pack(fill="x", padx=14, pady=(10, 8))
+        ctk.CTkLabel(top, text=title, font=font(15, bold=True), text_color=TEXT).pack(side="left")
         if tag:
             tag_chip(top, *tag).pack(side="left", padx=10)
         ctk.CTkFrame(form, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", padx=1)
-        ctk.CTkLabel(form, text=hello, font=font(17), text_color=TEXT,
-                     anchor="w").pack(fill="x", padx=16, pady=(12, 0))
-        ctk.CTkLabel(form, text=sub, font=font(13), text_color=MUTED, anchor="w",
-                     justify="left", wraplength=620).pack(fill="x", padx=16, pady=(2, 12))
+        ctk.CTkLabel(form, text=hello, font=font(16), text_color=TEXT,
+                     anchor="w").pack(fill="x", padx=14, pady=(10, 0))
+        ctk.CTkLabel(form, text=sub, font=font(12), text_color=MUTED, anchor="w",
+                     justify="left", wraplength=620).pack(fill="x", padx=14, pady=(0, 10))
         ctk.CTkFrame(form, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", padx=1)
         fields = ctk.CTkFrame(form, fg_color="transparent")
         fields.pack(fill="x", padx=14, pady=(12, 14))
@@ -771,8 +671,8 @@ class StartPage(Page):
     def build(self, **_):
         ctk.CTkLabel(self, text="Welcome to SmartLab", font=font(24, bold=True),
                      text_color=TEXT).pack(anchor="w")
-        ctk.CTkLabel(self, text="Choose your sign-in type", font=font(20, bold=True),
-                     text_color=TEXT).pack(anchor="w", pady=(12, 12))
+        ctk.CTkLabel(self, text="Choose your sign-in type", font=font(16, bold=True),
+                     text_color=TEXT).pack(anchor="w", pady=(10, 10))
 
         self.card_row = ctk.CTkFrame(self, fg_color="transparent")
         self.card_row.pack(fill="x")
@@ -787,8 +687,8 @@ class StartPage(Page):
         self.cards.append(("student", new))
         self._layout_cards("all")
 
-        ctk.CTkLabel(self, text="Need help?", font=font(20, bold=True),
-                     text_color=TEXT).pack(anchor="w", pady=(28, 12))
+        ctk.CTkLabel(self, text="Need help?", font=font(16, bold=True),
+                     text_color=TEXT).pack(anchor="w", pady=(22, 10))
         chips = ctk.CTkFrame(self, fg_color="transparent")
         chips.pack(anchor="w")
         self.chips: dict[str, ctk.CTkButton] = {}
@@ -808,33 +708,33 @@ class StartPage(Page):
     def _card(self, title, desc, icon_name, tags, accent, command) -> ctk.CTkFrame:
         card = ctk.CTkFrame(self.card_row, fg_color="transparent")
         thumb = ctk.CTkFrame(card, fg_color=WHITE, corner_radius=10, border_width=2,
-                             border_color=BORDER, height=184)
+                             border_color=BORDER, height=150)
         thumb.pack(fill="x")
         thumb.pack_propagate(False)
         if icon_name:
-            box = ctk.CTkFrame(thumb, fg_color=FIELD, corner_radius=8, height=100)
-            box.pack(fill="x", padx=14, pady=(14, 10))
+            box = ctk.CTkFrame(thumb, fg_color=FIELD, corner_radius=8, height=68)
+            box.pack(fill="x", padx=14, pady=(14, 8))
             box.pack_propagate(False)
-            ctk.CTkLabel(box, text="", image=icon(icon_name, accent, 42)).place(relx=0.5, rely=0.5, anchor="center")
-            ctk.CTkFrame(thumb, fg_color=FIELD, height=7, width=110, corner_radius=3).pack(
-                anchor="w", padx=14, pady=(0, 12))
+            ctk.CTkLabel(box, text="", image=icon(icon_name, accent, 30)).place(relx=0.5, rely=0.5, anchor="center")
+            ctk.CTkFrame(thumb, fg_color=FIELD, height=6, width=88, corner_radius=3).pack(
+                anchor="w", padx=14, pady=(0, 8))
             chips = ctk.CTkFrame(thumb, fg_color="transparent")
             chips.pack(anchor="w", padx=10)
             for text, color in tags:
-                tag_chip(chips, text, color).pack(side="left", padx=(0, 4))
+                tag_chip(chips, text, color, small=True).pack(side="left", padx=(0, 3))
         else:
             inner = ctk.CTkFrame(thumb, fg_color="transparent")
             inner.place(relx=0.5, rely=0.47, anchor="center")
-            ctk.CTkLabel(inner, text="", image=icon("plus_circle", TEXT, 52)).pack()
-            ctk.CTkLabel(inner, text="New Account", font=font(15), text_color=MUTED).pack(pady=(6, 0))
+            ctk.CTkLabel(inner, text="", image=icon("plus_circle", TEXT, 40)).pack()
+            ctk.CTkLabel(inner, text="New Account", font=font(13), text_color=MUTED).pack(pady=(4, 0))
             for text, color in tags:
                 tag_chip(inner, text, color).pack(pady=(6, 0))
         top = ctk.CTkFrame(card, fg_color="transparent")
-        top.pack(fill="x", pady=(10, 2))
-        ctk.CTkLabel(top, text=title, font=font(18, bold=True), text_color=TEXT).pack(side="left")
+        top.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(top, text=title, font=font(14, bold=True), text_color=TEXT).pack(side="left")
         if icon_name:
-            ctk.CTkLabel(top, text="", image=icon("dots_v", TEXT, 16)).pack(side="right")
-        ctk.CTkLabel(card, text=desc, font=font(14), text_color=MUTED, wraplength=230,
+            ctk.CTkLabel(top, text="", image=icon("dots_v", TEXT, 14)).pack(side="right")
+        ctk.CTkLabel(card, text=desc, font=font(12), text_color=MUTED, wraplength=165,
                      justify="left", anchor="w").pack(fill="x")
 
         def hover(on: bool):
@@ -867,15 +767,11 @@ class StartPage(Page):
         if key == "forgot":
             self.app.show("reset", role=self.app.last_role)
             return
-        if key != "all" and key == getattr(self, "chip_on", "all"):   # click the chosen chip again -> All
-            key = "all"
-        self.chip_on = key
         self._layout_cards(key)
         for k, b in self.chips.items():
             on = k == key
-            # selected chip: lighter green (#7FAE68)
-            b.configure(fg_color="#7FAE68" if on else WHITE, hover_color="#6E9C59" if on else FIELD,
-                        text_color=WHITE if on else TEXT, border_color="#7FAE68" if on else BORDER)
+            b.configure(fg_color=MOSS if on else WHITE, hover_color=MOSS_HOVER if on else FIELD,
+                        text_color=WHITE if on else TEXT, border_color=MOSS if on else BORDER)
 
 
 class SignInPage(Page):
@@ -919,7 +815,7 @@ class SignInPage(Page):
         link(row, " Forgot password?", lambda: self.app.show("reset", role=role),
              image=icon("star", AMBER, 14)).pack(side="right")
 
-        self.button = primary_button(fields, "Sign In", self.submit, height=52)
+        self.button = primary_button(fields, "Sign In", self.submit)
         self.button.pack(fill="x")
         self.message = MessageBox(fields)
 
@@ -989,7 +885,7 @@ class SignUpPage(Page):
 
         card = FieldCard(f, "I am a")
         card.pack(fill="x", pady=(0, 10))
-        self.kind = card.add(Segment(card, ["Undergraduate", "Graduate"], command=self._kind_changed, big=True))
+        self.kind = card.add(Segment(card, ["Undergraduate", "Graduate"], command=self._kind_changed))
 
         self.year_row = self.grid_pair(f)
         c1, c2 = FieldCard(self.year_row, "Class year"), FieldCard(self.year_row, "Semester")
@@ -1010,7 +906,7 @@ class SignUpPage(Page):
         self.enter_chain(self.full_name, self.school_no, self.email, self.phone,
                          self.password, self.confirm, self.submit)
 
-        self.button = primary_button(f, "Create Account", self.submit, height=44)
+        self.button = primary_button(f, "Create Account", self.submit)
         self.button.pack(fill="x")
         self.message = MessageBox(f)
 
@@ -1064,7 +960,7 @@ class SignUpPage(Page):
             pill.pack_propagate(False)
             ctk.CTkLabel(pill, text=key, font=font(13), text_color=MUTED).pack(side="left", padx=16)
             ctk.CTkLabel(pill, text=str(value), font=font(13, bold=True), text_color=TEXT).pack(side="right", padx=16)
-        primary_button(f, "Go to Sign In", height=52, command=lambda: self.app.show(
+        primary_button(f, "Go to Sign In", lambda: self.app.show(
             "signin", role=user["role"], prefill=user["school_no"])).pack(fill="x", pady=(12, 0))
 
 
@@ -1103,7 +999,7 @@ class ResetPage(Page):
 
         card = FieldCard(f, "New password")
         card.pack(fill="x", pady=(0, 10))
-        self.mode = card.add(Segment(card, [self.GENERATE, self.OWN], command=self._mode_changed, big=True))
+        self.mode = card.add(Segment(card, [self.GENERATE, self.OWN], command=self._mode_changed))
 
         self.own_row = self.grid_pair(f)
         c1, c2 = FieldCard(self.own_row, "New password"), FieldCard(self.own_row, "Repeat new password")
@@ -1116,7 +1012,7 @@ class ResetPage(Page):
                          lambda: self.new_pw if self.mode.get() == self.OWN else self.submit())
         self.enter_chain(self.new_pw, self.repeat_pw, self.submit)
 
-        self.button = primary_button(f, "Generate New Password", self.submit, height=44)
+        self.button = primary_button(f, "Generate New Password", self.submit)
         self.button.pack(fill="x")
         self.message = MessageBox(f)
         self._mode_changed(self.GENERATE)
@@ -1278,9 +1174,9 @@ class HelpPage(Page):
         f = self.form_header(form, "Frequently asked questions", "Need help signing in?",
                              "Short answers to the most common questions.")
         for question, answer in self.FAQ:
-            card = FieldCard(f, question, label_icon="question", big=True)
+            card = FieldCard(f, question, label_icon="question")
             card.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(card, text=answer, font=font(14), text_color=MUTED, wraplength=640,
+            ctk.CTkLabel(card, text=answer, font=font(13), text_color=MUTED, wraplength=600,
                          justify="left", anchor="w").pack(fill="x", padx=12, pady=(0, 12))
 
 
@@ -1784,7 +1680,7 @@ class HomePage(MenuPage):
         if not cfg.get("grid_card"):
             return
         self.grid_head = ctk.CTkFrame(self, fg_color="transparent")
-        self.grid_head.pack(fill="x", pady=(56, 12))
+        self.grid_head.pack(fill="x", pady=(4, 8))
         ctk.CTkLabel(self.grid_head, text=cfg["grid_title"], font=font(15, bold=True), text_color=TEXT,
                      height=22).pack(side="left")
         self.grid_more = link(self.grid_head, "", lambda: self.go(cfg["grid_tab"]), size=13, underline=False)
@@ -1912,7 +1808,7 @@ class HomePage(MenuPage):
                 size="small", new="Join a Lab Session", new_tab="sessions", recents_title="My reservations",
                 recents_tab="sessions", recents_empty="No reservations yet. Join a lab session below.",
                 recent_card=self._reservation_card,
-                grid_title="Lab sessions you can join", grid_tab="sessions", search_hint="Search lab sessions",
+                grid_title="Open lab sessions", grid_tab="sessions", search_hint="Search experiment or instructor",
                 grid_card=self._session_card, grid_empty="No lab sessions match. Try another filter.",
                 chips=[("fav", "My Favourites", None), ("week", "This week", SKY),
                        ("free", "Benches free", MOSS), ("joined", "Joined", PINK)],
@@ -2140,7 +2036,7 @@ class ComingSoonPage(MenuPage):
         if picked:
             name = picked.get("name") or picked.get("template") or picked.get("experiment") or ""
             ctk.CTkLabel(inner, text=f"Selected on Home: {name}", font=font(13), text_color=MUTED).pack(anchor="w")
-        link(inner, " Back to Home", lambda: self.go("home"), size=15, image=icon("chev_left", MOSS, 16),
+        link(inner, " Back to Home", lambda: self.go("home"), image=icon("chev_left", MOSS, 12),
              underline=False).pack(anchor="w", pady=(12, 0))
 
 
@@ -2485,7 +2381,7 @@ class StudentSessionsPage(StepPage):
         day = f"{day}, {start:%a %d/%m}" if day in ("Today", "Tomorrow", "Yesterday") else f"{start:%a %d/%m/%Y}"
         info = (("clock", f"{day} · {start:%H:%M}–{local(s['end_time']):%H:%M}"),
                 ("pin", s.get("room") or "Room to be announced"),
-                ("users", s["instructor"]))
+                ("users", " · ".join(x for x in (s["instructor"], s.get("target_group")) if x)))
         for icon_name, value in info:
             line = ctk.CTkFrame(self.detail, fg_color="transparent")
             line.pack(anchor="w", pady=(4, 0))
@@ -2546,22 +2442,14 @@ class StudentSessionsPage(StepPage):
             text(box, note, 13, wraplength=370).pack(anchor="w", padx=14, pady=10)
 
     def _materials(self, side, d: dict) -> None:
-        # framed card: light-green title bar + one row per material
-        box = ctk.CTkFrame(side, fg_color=WHITE, corner_radius=12, border_width=1, border_color=BORDER)
-        box.pack(fill="x")
-        head = ctk.CTkFrame(box, fg_color=LGREEN, corner_radius=10, height=40)
-        head.pack(fill="x", padx=3, pady=(3, 4))
-        head.pack_propagate(False)
-        text(head, "Your materials", 14, bold=True).pack(side="left", padx=12)
-        text(head, str(len(d["materials"])), 12, color=MUTED).pack(side="right", padx=12)
-        for i, (name, _kind, qty) in enumerate(d["materials"]):
-            if i:
-                ctk.CTkFrame(box, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x", padx=12)
-            r = ctk.CTkFrame(box, fg_color="transparent", height=34, width=250)
-            r.pack(fill="x", padx=6, pady=(0, 6 if i == len(d["materials"]) - 1 else 0))
+        text(side, "Your materials (from the template)", 14, bold=True).pack(anchor="w", pady=(0, 6))
+        for name, _kind, qty in d["materials"]:
+            r = ctk.CTkFrame(side, fg_color="transparent", height=34, width=250)
+            r.pack(fill="x")
             r.pack_propagate(False)
             text(r, short(name, 27), 12).pack(side="left", padx=8)
-            text(r, qty, 12, bold=True).pack(side="right", padx=8)
+            text(r, qty, 12).pack(side="right", padx=8)
+            ctk.CTkFrame(side, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
         if d["devices"]:
             text(side, f"Devices ({', '.join(d['devices'])}) belong to the session.", 12, color=MUTED,
                  wraplength=240).pack(anchor="w", pady=(8, 0))
@@ -3318,9 +3206,6 @@ INBOX_TYPES = {   # type -> (pill text, colour, chip)
 }
 
 
-INBOX_TEXT = {AMBER: "#8A6000", SKY: "#1C6FA0", PINK: "#A12C89", CORAL: "#B8402F"}  # darker text on the tint
-
-
 class InboxPage(StepPage):
     """In-app e-mails (notifications from database.py v2.3)."""
     tab = "inbox"
@@ -3351,7 +3236,7 @@ class InboxPage(StepPage):
         self.list = ctk.CTkFrame(box, fg_color="transparent", width=390)
         self.list.grid(row=0, column=0, sticky="nsw", pady=12)
         self.list.pack_propagate(False)
-        ctk.CTkFrame(box, fg_color=BORDER, width=2, corner_radius=0).grid(row=0, column=1, sticky="ns")
+        ctk.CTkFrame(box, fg_color=BORDER, width=1, corner_radius=0).grid(row=0, column=1, sticky="ns")
         self.reader = ctk.CTkFrame(box, fg_color="transparent")
         self.reader.grid(row=0, column=2, sticky="nsew", padx=30, pady=24)
         self.messages: list[dict] = []
@@ -3396,30 +3281,26 @@ class InboxPage(StepPage):
 
     def _row(self, m: dict) -> None:
         on = m["notification_id"] == self.open_id
-        row = ctk.CTkFrame(self.list, fg_color=LGREEN if on else WHITE, corner_radius=0, height=96,
+        row = ctk.CTkFrame(self.list, fg_color=LGREEN if on else WHITE, corner_radius=0, height=86,
                            cursor="hand2")
         row.pack(fill="x")
         row.pack_propagate(False)
-        if on:   # green bars on both sides: this is the mail shown on the right
+        if on:
             ctk.CTkFrame(row, fg_color=MOSS, width=4, corner_radius=0).pack(side="left", fill="y")
-            ctk.CTkFrame(row, fg_color=MOSS, width=4, corner_radius=0).pack(side="right", fill="y")
         dot = ctk.CTkFrame(row, fg_color="transparent", width=22)
         dot.pack(side="left", fill="y", padx=(12, 0))
-        label, color, _chip = INBOX_TYPES.get(m["type"], (m["type"].replace("_", " ").title(), MUTED, ""))
-        if not m["is_read"]:   # unread dot, in the same colour as the type label
-            ctk.CTkLabel(dot, text="", image=icon("dot", color, 10), width=14).pack(pady=(14, 0))
+        if not m["is_read"]:
+            ctk.CTkLabel(dot, text="", image=icon("dot", SKY, 10), width=14).pack(pady=(14, 0))
         inner = ctk.CTkFrame(row, fg_color="transparent")
         inner.pack(side="left", fill="both", expand=True, padx=(4, 18), pady=10)
         bold = not m["is_read"]
         top = ctk.CTkFrame(inner, fg_color="transparent")
         top.pack(fill="x")
-        ctk.CTkLabel(top, text=label, font=font(11, bold=True), text_color=INBOX_TEXT.get(color, color), height=20,
-                     fg_color=tint(color, 0.16, WHITE), corner_radius=10).pack(side="left", ipadx=8)
-        text(top, "Smart Lab", 12, color=MUTED, height=20).pack(side="left", padx=(8, 0))
+        text(top, "Smart Lab", 14, bold=bold, height=20).pack(side="left")
         when = local(m["deliver_at"])
         stamp = f"{when:%H:%M}" if fmt_day(when) == "Today" else when.strftime("%a %d/%m")
         text(top, stamp, 12, bold=bold, color=TEXT if bold else MUTED, height=20).pack(side="right")
-        text(inner, short(m["title"], 44), 14, bold=True, height=22).pack(anchor="w", pady=(4, 0))
+        text(inner, short(m["title"], 44), 14, bold=bold, height=20).pack(anchor="w")
         preview = " ".join(line for line in m["body"].split("\n")[1:] if line.strip())
         text(inner, short(preview, 54), 12, color=MUTED, height=18).pack(anchor="w")
         ctk.CTkFrame(self.list, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
@@ -3435,16 +3316,13 @@ class InboxPage(StepPage):
         for w in self.reader.winfo_children():
             w.destroy()
         r = self.reader
-        # Gmail-like: big subject + type label next to it, sender line, body indented under the name
         top = ctk.CTkFrame(r, fg_color="transparent")
-        top.pack(fill="x", padx=(52, 0))
+        top.pack(fill="x")
         label, color, _chip = INBOX_TYPES.get(m["type"], (m["type"].title(), MUTED, ""))
-        text(top, m["title"], 22, wraplength=520).pack(side="left")
-        ctk.CTkLabel(top, text=label, font=font(11, bold=True), text_color=INBOX_TEXT.get(color, color),
-                     height=22, fg_color=tint(color, 0.16, WHITE), corner_radius=6).pack(
-            side="left", padx=(12, 0), ipadx=6)
+        tag_chip(top, label, color).pack(side="right", anchor="n")
+        text(top, m["title"], 20, bold=True, wraplength=560).pack(side="left")
         sender = ctk.CTkFrame(r, fg_color="transparent")
-        sender.pack(fill="x", pady=(18, 0))
+        sender.pack(fill="x", pady=(16, 0))
         av = ctk.CTkFrame(sender, fg_color=LGREEN, corner_radius=20, width=40, height=40)
         av.pack(side="left")
         av.pack_propagate(False)
@@ -3455,50 +3333,23 @@ class InboxPage(StepPage):
         line.pack(anchor="w")
         text(line, "Smart Lab", 14, bold=True).pack(side="left")
         text(line, "  <no-reply@smartlab>", 12, color=MUTED).pack(side="left")
-        text(names, f"to {m.get('recipient_email') or 'me'}", 12, color=MUTED).pack(anchor="w")
+        text(names, f"To: {m.get('recipient_email') or ''}", 12, color=MUTED).pack(anchor="w")
         when = local(m["deliver_at"])
-        text(sender, f"{when:%a %d %b %Y, %H:%M}", 12, color=MUTED).pack(side="right", anchor="n")
-        # body like an HTML e-mail: grey backdrop, white card, logo, grey intro box, detail list
-        backdrop = ctk.CTkFrame(self.reader, fg_color="#F4F5F3", corner_radius=10)
-        backdrop.pack(fill="x", padx=(52, 0), pady=(18, 0))
-        r = ctk.CTkFrame(backdrop, fg_color=WHITE, corner_radius=10)
-        r.pack(fill="x", padx=40, pady=22)
-        brand = ctk.CTkFrame(r, fg_color="transparent")
-        brand.pack(anchor="w", padx=30, pady=(26, 14))
-        logo = ctk.CTkFrame(brand, fg_color=MOSS, corner_radius=8, width=44, height=44)
-        logo.pack(side="left")
-        logo.pack_propagate(False)
-        ctk.CTkLabel(logo, text="", image=icon("flask", WHITE, 24)).place(relx=0.5, rely=0.5, anchor="center")
-        text(brand, "Smart Lab", 20, bold=True).pack(side="left", padx=(12, 0))
-        intro, details, outro = [], [], []
+        text(sender, f"{when:%a %d/%m/%Y · %H:%M}", 12, color=MUTED).pack(side="right")
+        ctk.CTkFrame(r, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", pady=16)
         for para in m["body"].split("\n"):
-            if not para.strip():
-                continue
             head, sep, rest = para.partition(": ")
             if sep and len(head) < 16 and head[:1].isupper():         # "Room: Chemistry Lab A"
-                details.append((head, rest))
-            else:
-                (outro if details else intro).append(para)
-        if intro:
-            box = ctk.CTkFrame(r, fg_color="#F3F4F2", corner_radius=8)
-            box.pack(fill="x", padx=30)
-            text(box, intro[0], 15, bold=True, wraplength=470).pack(anchor="w", padx=20, pady=(16, 4))
-            for para in intro[1:]:
-                text(box, para, 14, color="#4A4A4A", wraplength=470).pack(anchor="w", padx=20, pady=(4, 0))
-            ctk.CTkFrame(box, fg_color="transparent", height=14).pack()
-        if details:
-            lst = ctk.CTkFrame(r, fg_color="transparent")
-            lst.pack(fill="x", padx=36, pady=(16, 0))
-            for head, rest in details:
-                p = ctk.CTkFrame(lst, fg_color="transparent")
-                p.pack(anchor="w", pady=2)
-                text(p, "•", 14).pack(side="left", padx=(0, 10))
+                p = ctk.CTkFrame(r, fg_color="transparent")
+                p.pack(anchor="w")
                 text(p, head + ":", 14, bold=True).pack(side="left")
                 text(p, " " + rest, 14).pack(side="left")
-        for para in outro:
-            text(r, para, 14, color=MUTED, wraplength=470).pack(anchor="w", padx=30, pady=(14, 0))
+            elif para:
+                text(r, para, 14, wraplength=600).pack(anchor="w")
+            else:
+                ctk.CTkFrame(r, fg_color="transparent", height=12).pack()
         buttons = ctk.CTkFrame(r, fg_color="transparent")
-        buttons.pack(anchor="w", padx=30, pady=(18, 26))
+        buttons.pack(anchor="w", pady=(18, 0))
         role = self.user["role"]
         if m.get("reservation_id") and role == "UNDERGRAD":
             green_button(buttons, "Open in Lab Sessions",
@@ -3609,21 +3460,6 @@ class RestockDialog(Dialog):
 # =====================================================================
 # 9e) LEFT MENU AFTER SIGN-IN  (role tabs with badges, avatar, sign out)
 # =====================================================================
-
-def rail_hover(item: ctk.CTkFrame, color: str = FIELD) -> None:
-    """Left menu item: soft gray rounded background while the mouse is over it (like YouTube)."""
-    def inside() -> bool:
-        x, y = item.winfo_pointerxy()
-        return (item.winfo_rootx() <= x < item.winfo_rootx() + item.winfo_width()
-                and item.winfo_rooty() <= y < item.winfo_rooty() + item.winfo_height())
-
-    def paint(on: bool) -> None:
-        if item.winfo_exists():
-            item.configure(fg_color=color if on else WHITE)
-    bind_all(item, "<Enter>", lambda _e: paint(True))
-    bind_all(item, "<Leave>", lambda _e: item.after(20, lambda: item.winfo_exists() and paint(inside())))
-
-
 class MenuRail(ctk.CTkFrame):
     def __init__(self, app: "SmartLabApp", user: dict):
         super().__init__(app, fg_color=WHITE, corner_radius=0, width=92)
@@ -3635,40 +3471,34 @@ class MenuRail(ctk.CTkFrame):
         logo.pack_propagate(False)
         ctk.CTkLabel(logo, text="", image=icon("flask", WHITE, 26)).place(relx=0.5, rely=0.5, anchor="center")
         self.items: dict[str, tuple] = {}
-        entries = MENU_RAIL[user["role"]]
-        # Sign out and the profile circle are packed FIRST at the bottom, so they always keep their full
-        # size; on a short window the gaps between menu items shrink instead (circle stays round)
-        out = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=10, cursor="hand2")
-        out.pack(side="bottom", fill="x", padx=6, pady=(0, 30))   # lifted up from the bottom edge
-        ctk.CTkLabel(out, text="", image=icon("logout", TEXT, 20), height=22).pack(pady=(4, 0))
-        ctk.CTkLabel(out, text="Sign out", font=font(12, bold=True), height=15).pack(pady=(0, 4))
-        bind_all(out, "<Button-1>", lambda _e: app.sign_out())
-        accent = ROLES[user["role"]]["accent"]
-        av = ctk.CTkFrame(self, fg_color=tint(accent, 0.35, WHITE), corner_radius=16, width=32, height=32)
-        av.pack(side="bottom", pady=(10, 14))   # gap between profile circle and Sign out
-        av.pack_propagate(False)
-        # short label (height 18): a taller label's square corners stuck out of the circle
-        ctk.CTkLabel(av, text=initials(user["full_name"]), font=font(13, bold=True), text_color=TEXT,
-                     height=18, width=0).place(relx=0.5, rely=0.5, anchor="center")
-        # space between menu items, like the sign-in rail; less when the role has many items (Lab Admin: 9)
-        gap = 18 if len(entries) <= 6 else 8
-        for icon_name, label, key in entries:
-            item = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=10, cursor="hand2")
-            item.pack(fill="x", padx=6, pady=(0, gap))
+        for icon_name, label, key in MENU_RAIL[user["role"]]:
+            item = ctk.CTkFrame(self, fg_color="transparent", cursor="hand2")
+            item.pack(pady=(0, 6))
             holder = ctk.CTkFrame(item, fg_color="transparent", width=64, height=26)
-            holder.pack(pady=(4, 0))
+            holder.pack()
             holder.pack_propagate(False)
             img = ctk.CTkLabel(holder, text="", width=30, height=24)
             img.place(relx=0.5, rely=0.5, anchor="center")
             lbl = ctk.CTkLabel(item, text=label, font=font(12, bold=True), height=15 if "\n" not in label else 30,
                                justify="center")
-            lbl.pack(pady=(0, 4))
+            lbl.pack()
             badge = ctk.CTkLabel(holder, text="", fg_color=CORAL, text_color=WHITE, corner_radius=8,
                                  font=font(10, bold=True), width=18, height=16)
             bind_all(item, "<Button-1>", lambda _e, k=key: app.show_tab(k))
-            rail_hover(item)
             self.items[key] = (img, lbl, icon_name, badge)
-        rail_hover(out)
+        # spacer: height=1, otherwise CTkFrame asks for 200 px and pushes Sign out off small screens
+        ctk.CTkFrame(self, fg_color="transparent", height=1).pack(fill="both", expand=True)
+        accent = ROLES[user["role"]]["accent"]
+        av = ctk.CTkFrame(self, fg_color=tint(accent, 0.35, WHITE), corner_radius=16, width=32, height=32)
+        av.pack(pady=(0, 6))
+        av.pack_propagate(False)
+        ctk.CTkLabel(av, text=initials(user["full_name"]), font=font(13, bold=True), text_color=TEXT).place(
+            relx=0.5, rely=0.5, anchor="center")
+        out = ctk.CTkFrame(self, fg_color="transparent", cursor="hand2")
+        out.pack(pady=(0, 10))
+        ctk.CTkLabel(out, text="", image=icon("logout", TEXT, 20), height=22).pack()
+        ctk.CTkLabel(out, text="Sign out", font=font(12, bold=True), height=15).pack()
+        bind_all(out, "<Button-1>", lambda _e: app.sign_out())
     def set_active(self, key: str) -> None:
         for k, (img, lbl, icon_name, _b) in self.items.items():
             color = MOSS if k == key else TEXT
@@ -3733,59 +3563,40 @@ class SmartLabApp(ctk.CTk):
                                              ("signup", "Sign Up", "signup", "signup"),
                                              ("reset", "Reset", "key", "reset"),
                                              ("help", "Help", "help", "help")):
-            item = ctk.CTkFrame(self.rail, fg_color=WHITE, corner_radius=10, cursor="hand2")
-            item.pack(fill="x", padx=6, pady=(0, 18))
+            item = ctk.CTkFrame(self.rail, fg_color="transparent", cursor="hand2")
+            item.pack(pady=(0, 14))
             img = ctk.CTkLabel(item, text="")
-            img.pack(pady=(6, 0))
+            img.pack()
             lbl = ctk.CTkLabel(item, text=text, font=font(13, bold=True), height=18)
-            lbl.pack(pady=(0, 6))
+            lbl.pack()
             bind_all(item, "<Button-1>", lambda _e, t=target: self.show(t, role=self.last_role))
-            rail_hover(item)
             self.nav_items[key] = (img, lbl, icon_name)
 
     def _setup_scrolling(self) -> None:
-        """Mouse wheel AND touchpad scroll whatever scrollable area is under the pointer
-        (the page, the inbox list, a long dropdown list...).
-        CustomTkinter's own handler drops the small steps a laptop touchpad sends and only knows one
-        area at a time, so it is switched off and this one handler does all scrolling."""
-        ctk.CTkScrollableFrame._mouse_wheel_all = lambda _self, _event: None
+        """Mouse wheel AND touchpad scroll the page from anywhere on it.
+        (CustomTkinter ignores the small steps a laptop touchpad sends, so we handle it here.)"""
+        self.content._parent_canvas.configure(yscrollincrement=1)     # 1 unit = 1 pixel
         self._wheel_rest = 0.0
-        for seq in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.unbind_all(seq)
             self.bind_all(seq, self._on_wheel, add="+")
 
-    def _scroll_target(self, widget):
-        """Nearest scrollable area around the widget that has something to scroll."""
-        w = widget
-        while w is not None:
-            if isinstance(w, ctk.CTkScrollableFrame):
-                canvas = w._parent_canvas
-                if canvas.yview() != (0.0, 1.0):
-                    return canvas
-            w = getattr(w, "master", None)
-        return None
-
     def _on_wheel(self, event) -> None:
+        canvas = self.content._parent_canvas
         try:
             widget = self.winfo_containing(event.x_root, event.y_root)
         except (KeyError, TypeError):
             return
-        if widget is None:
+        if widget is None or not self.content._check_if_valid_scroll(widget):
             return
-        canvas = self._scroll_target(widget)
-        if canvas is None:                              # nothing under the pointer can scroll
+        if canvas.yview() == (0.0, 1.0):              # page fits, nothing to scroll
             return
-        canvas.configure(yscrollincrement=1)            # 1 unit = 1 pixel, smooth for touchpads
         if getattr(event, "num", None) == 4:            # Linux wheel up
             pixels = -60.0
         elif getattr(event, "num", None) == 5:          # Linux wheel down
             pixels = 60.0
-        elif sys.platform == "darwin":                  # Mac: small numbers per step
-            pixels = -event.delta * 15
-        else:                                           # Windows: 120 per wheel notch, touchpad: small steps
-            pixels = -event.delta * 0.5
-        if getattr(self, "_wheel_canvas", None) is not canvas:   # new area: forget leftovers
-            self._wheel_canvas, self._wheel_rest = canvas, 0.0
+        else:                                           # Windows: 120 per notch, touchpad: small steps
+            pixels = -event.delta * (0.5 if sys.platform == "win32" else 15)
         self._wheel_rest += pixels
         step = int(self._wheel_rest)
         self._wheel_rest -= step
