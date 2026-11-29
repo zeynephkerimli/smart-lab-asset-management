@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import threading
 from contextlib import contextmanager
 import unicodedata
 from datetime import date, datetime
@@ -133,18 +132,9 @@ class Database:
             )
         self.connect_timeout = connect_timeout
         self._conn = None
-        # One connection is shared by the UI thread and background tasks: only one
-        # statement / transaction may use it at a time (RLock: transaction() may call _one).
-        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Connection & transaction helpers
-    #
-    # Speed (v2.6): the connection stays in AUTOCOMMIT mode, so a single
-    # statement (_all / _one) is ONE round trip to Neon instead of three
-    # (BEGIN + statement + COMMIT). A single statement is still atomic on its
-    # own. Several statements that must succeed or fail together use
-    # transaction(), which switches autocommit off for the block.
     # ------------------------------------------------------------------
     def _connection(self):
         if self._conn is None or self._conn.closed:
@@ -152,75 +142,53 @@ class Database:
                 # UTF-8 always: Turkish names (ş, ı, ö) and symbols like "—" in schema.sql
                 self._conn = psycopg2.connect(self.dsn, connect_timeout=self.connect_timeout,
                                               client_encoding="UTF8")
-                self._conn.autocommit = True
             except psycopg2.Error as exc:
                 raise DatabaseError(f"Cannot connect to the database: {_clean_message(exc)}") from exc
         return self._conn
 
-    def connect(self) -> None:
-        """Open the connection now (e.g. in the background while the login screen is shown)."""
-        with self._lock:
-            self._connection()
-
     @contextmanager
     def transaction(self) -> Iterator[Any]:
         """All statements inside the block commit together or roll back together."""
-        with self._lock:
-            conn = self._connection()
-            conn.autocommit = False
-            cur = conn.cursor(cursor_factory=RealDictCursor)
-            try:
-                yield cur
-                conn.commit()
-            except psycopg2.Error as exc:
-                conn.rollback()
-                raise DatabaseError(_clean_message(exc)) from exc
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                cur.close()
-                if not conn.closed:
-                    conn.autocommit = True
-
-    def _run(self, sql: str, params: Iterable, one: bool) -> Any:
-        """One statement in autocommit mode = one round trip."""
-        with self._lock:
-            conn = self._connection()
-            try:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute(sql, tuple(params))
-                    if one:
-                        row = cur.fetchone()
-                        return dict(row) if row else None
-                    return [dict(r) for r in cur.fetchall()]
-            except psycopg2.Error as exc:
-                raise DatabaseError(_clean_message(exc)) from exc
+        conn = self._connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        try:
+            yield cur
+            conn.commit()
+        except psycopg2.Error as exc:
+            conn.rollback()
+            raise DatabaseError(_clean_message(exc)) from exc
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
 
     def _all(self, sql: str, params: Iterable = ()) -> list[dict]:
-        return self._run(sql, params, one=False)
+        with self.transaction() as cur:
+            cur.execute(sql, tuple(params))
+            return [dict(r) for r in cur.fetchall()]
 
     def _one(self, sql: str, params: Iterable = ()) -> Optional[dict]:
-        return self._run(sql, params, one=True)
+        with self.transaction() as cur:
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+            return dict(row) if row else None
 
     def close(self) -> None:
-        with self._lock:
-            if self._conn is not None and not self._conn.closed:
-                self._conn.close()
+        if self._conn is not None and not self._conn.closed:
+            self._conn.close()
 
     def init_schema(self, path: Path | str = SCHEMA_FILE) -> None:
         """Drop and recreate all tables + seed data from schema.sql (development only!)."""
         sql = Path(path).read_text(encoding="utf-8")
-        with self._lock:
-            conn = self._connection()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql)      # schema.sql has its own BEGIN / COMMIT
-            except psycopg2.Error as exc:
-                if not conn.closed:       # close schema.sql's own open BEGIN block
-                    with conn.cursor() as cur:
-                        cur.execute("ROLLBACK")
-                raise DatabaseError(_clean_message(exc)) from exc
+        conn = self._connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql)          # schema.sql has its own BEGIN / COMMIT
+            conn.commit()
+        except psycopg2.Error as exc:
+            conn.rollback()
+            raise DatabaseError(_clean_message(exc)) from exc
 
     # ------------------------------------------------------------------
     # Users — FR-01
