@@ -12,7 +12,7 @@ Draft D (desktop table only, no mobile basket).
         Edit button of the Inventory detail window).
 
 Tabs (one grey bar, selected part blue): Stock (glassware + chemicals) · Benches · All assets.
-Per-column filters, 10 rows per page, info / edit buttons on every row.
+Per-column filters, 8 rows per page, info / edit buttons on every row.
 Status changes and restocks are logged by the database automatically
 (asset_events: STATUS_CHANGED / RESTOCKED).
 
@@ -25,6 +25,7 @@ from tkinter import messagebox
 from typing import Any, Callable, Optional
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
 
 from database import DatabaseError, get_db
 from inventory_common import (BG, BORDER, CARD, CATEGORY_COLORS, CATEGORY_LABELS, GREEN, IMAGE_BG,
@@ -32,11 +33,16 @@ from inventory_common import (BG, BORDER, CARD, CATEGORY_COLORS, CATEGORY_LABELS
                               asset_image, badge, box, bring_to_front, demo, fmt_qty, font, is_bench, kind,
                               num, run_async, widget_scaling)
 
-PAGE_SIZE = 10
+PAGE_SIZE = 8           # rows per page: Prev / Next stay on screen without scrolling
 # (title, min width in px at 100 % scaling, weight). ONE grid holds header, filters and rows,
 # so every column lines up; "Asset name" takes the extra width.
+# "Asset name" is as wide as the longest name (see _fit_name_column), so Stock sits right
+# next to it; the empty last column takes the spare width at the right end.
 COLUMNS = [("Actions", 80, 0), ("Photo", 64, 0), ("Category", 112, 0), ("Active", 56, 0),
-           ("Tags", 140, 0), ("Serial / QR", 130, 0), ("Asset name", 170, 1), ("Stock", 90, 0)]
+           ("Tags", 140, 0), ("Serial / QR", 130, 0), ("Asset name", 170, 0), ("Stock", 90, 0),
+           ("", 0, 1)]
+NAME_COL = 6
+NAME_MIN, NAME_MAX = 170, 330          # px at 100 % (names longer than NAME_MAX wrap)
 TABS = ("Stock", "Benches", "All assets")
 
 # blue of the "Upcoming" chip on Home (SKY in ui_screens.py); dark text keeps it readable
@@ -45,6 +51,28 @@ SKY_HOVER = "#4AA8DA"
 SKY_TEXT = "#0E3A52"
 SKY_LIGHT = "#E3F3FB"
 OK_TAG = ("OK", GREEN)
+
+
+_PENCIL: dict[int, ctk.CTkImage] = {}
+
+
+def pencil_icon(size: int = 18) -> ctk.CTkImage:
+    """Pencil drawn with Pillow (the ✎ character is drawn tiny / as an arrow by Segoe UI)."""
+    if size not in _PENCIL:
+        img = Image.new("RGBA", (96, 96), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        k = 0.7071                                         # pencil lies at 45°
+        tip, end, half = (14.0, 82.0), (80.0, 16.0), 11.0
+
+        def at(p: tuple, along: float, side: float) -> tuple:
+            return (p[0] + along * k + side * k, p[1] - along * k + side * k)
+
+        cone = at(tip, 20, 0)
+        outline = [tip, at(cone, 0, half), at(end, 0, half), at(end, 0, -half), at(cone, 0, -half), tip]
+        d.line(outline, fill=TEXT, width=7, joint="curve")
+        d.line([at(end, -16, half), at(end, -16, -half)], fill=TEXT, width=7)        # eraser band
+        _PENCIL[size] = ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+    return _PENCIL[size]
 
 
 def tags_for(asset: dict) -> list[tuple[str, tuple[str, str]]]:
@@ -81,6 +109,7 @@ class AssetManagementPage(ctk.CTkFrame):
         self.row_widgets: list[Any] = []
         self.page = 0
         self.tab = "All assets"
+        self.sort_dir: Optional[str] = None      # None = database order, "asc" = A→Z, "desc" = Z→A
         self._job = None
 
         panel = ctk.CTkFrame(self, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
@@ -114,9 +143,16 @@ class AssetManagementPage(ctk.CTkFrame):
             self.grid_tbl.grid_columnconfigure(i, minsize=int(minsize * scale), weight=weight)
 
         for i, (title, _m, _w) in enumerate(COLUMNS):
-            ctk.CTkLabel(self.grid_tbl, text=title, font=font(13, "bold"), text_color="#3A3A3A",
-                         anchor="e" if title == "Stock" else "w").grid(
-                row=0, column=i, sticky="e" if title == "Stock" else "w", padx=10, pady=(4, 8))
+            if not title:
+                continue
+            lbl = ctk.CTkLabel(self.grid_tbl, text=title, font=font(13, "bold"), text_color="#3A3A3A",
+                               anchor="e" if title == "Stock" else "w")
+            lbl.grid(row=0, column=i, sticky="e" if title == "Stock" else "w", padx=10, pady=(4, 8))
+            if i == NAME_COL:                  # click the header to sort by name
+                self.name_header = lbl
+                lbl.configure(cursor="hand2")
+                lbl.bind("<Button-1>", lambda _e: self.toggle_sort())
+        self._paint_sort_header()
         self._line(1, color=BORDER)
         self.filters: dict[int, ctk.CTkEntry] = {}
         for i, hint in ((2, "Category"), (4, "Tag"), (5, "Serial"), (6, "Search name…")):
@@ -127,17 +163,20 @@ class AssetManagementPage(ctk.CTkFrame):
             self.filters[i] = e
         self._line(3, color=BORDER)
 
-        # --- footer -------------------------------------------------------------
+        # --- footer: "Showing ..." on the left, Prev / Page / Next in the middle --------
         foot = box(panel)
         foot.pack(fill="x", padx=22, pady=14)
-        self.showing = ctk.CTkLabel(foot, text="", font=font(13), text_color=MUTED)
-        self.showing.pack(side="left")
-        self.next_btn = sky_button(foot, "Next  ›", lambda: self.go(1))
-        self.next_btn.pack(side="right")
-        self.page_label = ctk.CTkLabel(foot, text="", font=font(14, "bold"), text_color=TEXT)
-        self.page_label.pack(side="right", padx=14)
-        self.prev_btn = sky_button(foot, "‹  Prev", lambda: self.go(-1))
-        self.prev_btn.pack(side="right")
+        foot.grid_columnconfigure((0, 2), weight=1, uniform="foot_side")   # equal sides = true centre
+        self.showing = ctk.CTkLabel(foot, text="", font=font(13), text_color=MUTED, anchor="w")
+        self.showing.grid(row=0, column=0, sticky="w")
+        pager = box(foot)
+        pager.grid(row=0, column=1)
+        self.prev_btn = sky_button(pager, "‹  Prev", lambda: self.go(-1))
+        self.prev_btn.pack(side="left")
+        self.page_label = ctk.CTkLabel(pager, text="", font=font(14, "bold"), text_color=TEXT)
+        self.page_label.pack(side="left", padx=14)
+        self.next_btn = sky_button(pager, "Next  ›", lambda: self.go(1))
+        self.next_btn.pack(side="left")
 
         self.reload()
 
@@ -160,6 +199,7 @@ class AssetManagementPage(ctk.CTkFrame):
     def _loaded(self, assets: list[dict], keep_page: bool) -> None:
         self.assets = assets
         self.count.configure(text=f"{len(assets)} assets")
+        self._fit_name_column()
         self._apply(keep_page=keep_page)
         if self.open_asset and self.open_asset.get("asset_id"):
             target, self.open_asset = self.open_asset, None
@@ -187,8 +227,22 @@ class AssetManagementPage(ctk.CTkFrame):
                 return False
         return True
 
+    @staticmethod
+    def _name_text(a: dict) -> str:
+        return a["name"] + (f" · {a['brand']}" if a.get("brand") else "")
+
+    def _fit_name_column(self) -> None:
+        """Asset name column = width of the longest name (all assets, so it does not jump
+        when paging), between NAME_MIN and NAME_MAX."""
+        f = font(13)
+        longest = max((f.measure(self._name_text(a)) for a in self.assets), default=0)
+        width = max(NAME_MIN, min(NAME_MAX, longest + 24))          # + padx of the cell
+        self.grid_tbl.grid_columnconfigure(NAME_COL, minsize=int(width * widget_scaling(self)))
+
     def _apply(self, keep_page: bool = False) -> None:
         self.rows = [a for a in self.assets if self._in_tab(a) and self._matches(a)]
+        if self.sort_dir:
+            self.rows.sort(key=lambda a: self._name_text(a).casefold(), reverse=self.sort_dir == "desc")
         pages = max(1, -(-len(self.rows) // PAGE_SIZE))
         self.page = min(self.page, pages - 1) if keep_page else 0
         self._render()
@@ -225,9 +279,12 @@ class AssetManagementPage(ctk.CTkFrame):
         cells: list[Any] = []
 
         acts = box(t)
-        for text, cmd in (("ⓘ", lambda: self.details(a)), ("✎", lambda: self.edit(a))):
-            ctk.CTkButton(acts, text=text, width=32, height=32, corner_radius=16, fg_color="transparent",
-                          hover_color="#EEEEEE", text_color=TEXT, font=font(15), command=cmd).pack(side="left")
+        ctk.CTkButton(acts, text="ⓘ", width=32, height=32, corner_radius=16, fg_color="transparent",
+                      hover_color="#EEEEEE", text_color=TEXT, font=font(15),
+                      command=lambda: self.details(a)).pack(side="left")
+        ctk.CTkButton(acts, text="", image=pencil_icon(17), width=32, height=32, corner_radius=16,
+                      fg_color="transparent", hover_color="#EEEEEE",
+                      command=lambda: self.edit(a)).pack(side="left")
         cells.append((acts, 0, "w"))
 
         thumb = box(t, width=42, height=42)
@@ -255,9 +312,8 @@ class AssetManagementPage(ctk.CTkFrame):
 
         cells.append((ctk.CTkLabel(t, text=a["serial_no"], font=ctk.CTkFont(family=MONO, size=12),
                                    text_color="#3F3F3F", anchor="w"), 5, "w"))
-        name = a["name"] + (f" · {a['brand']}" if a.get("brand") else "")
-        cells.append((ctk.CTkLabel(t, text=name, font=font(13), text_color=TEXT, anchor="w",
-                                   justify="left", wraplength=300), 6, "w"))
+        cells.append((ctk.CTkLabel(t, text=self._name_text(a), font=font(13), text_color=TEXT, anchor="w",
+                                   justify="left", wraplength=NAME_MAX - 20), NAME_COL, "w"))
         cells.append((ctk.CTkLabel(t, text=fmt_qty(a["current_stock"], a["unit"]), font=font(13, "bold"),
                                    text_color="#9A2A22" if a.get("is_low_stock") else TEXT,
                                    anchor="e"), 7, "e"))
@@ -268,6 +324,17 @@ class AssetManagementPage(ctk.CTkFrame):
         self.row_widgets.append(self._line(r + 1))
 
     # ---------------------------------------------------------------- events
+    def toggle_sort(self) -> None:
+        """Name header: first click A→Z, then Z→A, A→Z, ..."""
+        self.sort_dir = "desc" if self.sort_dir == "asc" else "asc"
+        self._paint_sort_header()
+        self._apply()
+
+    def _paint_sort_header(self) -> None:
+        arrow = {"asc": "  ▲", "desc": "  ▼"}.get(self.sort_dir or "", "  ↕")
+        self.name_header.configure(text="Asset name" + arrow,
+                                   text_color=TEXT if self.sort_dir else "#3A3A3A")
+
     def set_tab(self, value: str) -> None:
         self.tab = value
         self._apply()
@@ -304,6 +371,150 @@ class AssetManagementPage(ctk.CTkFrame):
 CATEGORIES = ("DEVICE", "GLASSWARE", "CHEMICAL")
 UNIT_OF = {"DEVICE": "PIECE", "GLASSWARE": "PIECE", "CHEMICAL": "ML"}   # BR-04
 STATUSES = ("ACTIVE", "MAINTENANCE", "FAULTY")
+
+# Edit dialog colours: a lighter green than PRIMARY, and one colour per status
+# (fill, hover, text). Maintenance uses the DEVICE yellow of the cards.
+LIGHT_GREEN = "#7DAE68"
+LIGHT_GREEN_HOVER = "#6E9E5A"
+STATUS_PILL = {"ACTIVE": (LIGHT_GREEN, LIGHT_GREEN_HOVER, "#FFFFFF"),
+               "MAINTENANCE": ("#F2B100", "#DDA200", "#4A3500"),
+               "FAULTY": ("#E5484D", "#CF3B40", "#FFFFFF")}
+FIELD_HOVER = "#DEDEDE"
+
+
+class StatusPills(ctk.CTkFrame):
+    """Grey rounded bar with three fully rounded buttons; the selected one takes its status colour.
+    .get() returns the database value (ACTIVE / MAINTENANCE / FAULTY)."""
+
+    def __init__(self, master: Any, value: str = "ACTIVE"):
+        super().__init__(master, fg_color=IMAGE_BG, corner_radius=23, height=46)
+        self.grid_columnconfigure((0, 1, 2), weight=1, uniform="pill")
+        self.buttons: dict[str, ctk.CTkButton] = {}
+        for i, s in enumerate(STATUSES):
+            b = ctk.CTkButton(self, text=STATUS_LABELS[s], height=36, corner_radius=18, border_width=0,
+                              font=font(13, "bold"), bg_color=IMAGE_BG, command=lambda s=s: self.set(s))
+            # Ends: 11 px in from the bar's round ends. A button is a square canvas with a rounded
+            # shape on it; with less room its square corners would poke out of the bar's curve.
+            b.grid(row=0, column=i, sticky="ew", pady=5, padx=(11 if i == 0 else 2, 11 if i == 2 else 2))
+            self.buttons[s] = b
+        self._value = "ACTIVE"
+        self.set(value if value in STATUSES else "ACTIVE")
+
+    def set(self, value: str) -> None:
+        self._value = value
+        for s, b in self.buttons.items():
+            if s == value:
+                fill, hover, text = STATUS_PILL[s]
+                b.configure(fg_color=fill, hover_color=hover, text_color=text)
+            else:
+                b.configure(fg_color=IMAGE_BG, hover_color=FIELD_HOVER, text_color="#3A3A3A")
+
+    def get(self) -> str:
+        return self._value
+
+
+class PillSelect(ctk.CTkFrame):
+    """Grey rounded box + our own drop-down list (white, rounded, dark text, ✓ on the chosen row,
+    coloured category dot). Drawn with CTk instead of the Windows menu, so it looks the same
+    everywhere. The list is placed inside the same window, just under the box."""
+
+    ROW_H = 36
+
+    def __init__(self, master: Any, window: Any, values: list[str], value: str,
+                 command: Optional[Callable[[str], None]] = None,
+                 dots: Optional[dict[str, str]] = None):
+        super().__init__(master, fg_color=IMAGE_BG, corner_radius=18, height=38)
+        self.window = window                       # the toplevel the list is drawn in
+        self.values = values
+        self.command = command
+        self.dots = dots or {}
+        self.popup: Optional[ctk.CTkFrame] = None
+        self.pack_propagate(False)
+        self._dot = ctk.CTkFrame(self, width=10, height=10, corner_radius=5, fg_color=IMAGE_BG,
+                                 bg_color=IMAGE_BG)
+        self._dot.pack(side="left", padx=(16, 8))
+        self._label = ctk.CTkLabel(self, text="", font=font(13), text_color=TEXT, anchor="w")
+        self._label.pack(side="left", fill="x", expand=True)
+        self._arrow = ctk.CTkLabel(self, text="▾", font=font(16), text_color=TEXT, width=20)
+        self._arrow.pack(side="right", padx=(0, 14))
+        for w in (self, self._dot, self._label, self._arrow):
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda _e: self.toggle(), add="+")
+            w.bind("<Enter>", lambda _e: self.configure(fg_color="#DEDEDE"), add="+")
+            w.bind("<Leave>", lambda _e: self.configure(fg_color=IMAGE_BG), add="+")
+        # a click anywhere else in the window closes the list
+        window.bind("<Button-1>", self._click_outside, add="+")
+        self._value = ""
+        self.set(value)
+
+    def get(self) -> str:
+        return self._value
+
+    def set(self, value: str) -> None:
+        self._value = value
+        self._label.configure(text=value)
+        self._dot.configure(fg_color=self.dots.get(value, IMAGE_BG))
+
+    @property
+    def is_open(self) -> bool:
+        return self.popup is not None
+
+    def toggle(self) -> None:
+        self.close() if self.is_open else self.open()
+
+    def open(self) -> None:
+        self.close()
+        pop = ctk.CTkFrame(self.window, fg_color="#FFFFFF", bg_color=CARD, corner_radius=14,
+                           border_width=1, border_color=BORDER)
+        for v in self.values:
+            chosen = v == self._value
+            row = ctk.CTkFrame(pop, fg_color=IMAGE_BG if chosen else "#FFFFFF", corner_radius=10,
+                               height=self.ROW_H)
+            row.pack(fill="x", padx=6, pady=(6 if v == self.values[0] else 0, 6 if v == self.values[-1] else 2))
+            row.pack_propagate(False)
+            parts = [row]
+            if v in self.dots:
+                dot = ctk.CTkFrame(row, width=10, height=10, corner_radius=5, fg_color=self.dots[v])
+                dot.pack(side="left", padx=(12, 8))
+                parts.append(dot)
+            lbl = ctk.CTkLabel(row, text=v, font=font(13, "bold" if chosen else "normal"),
+                               text_color=TEXT, anchor="w")
+            lbl.pack(side="left", fill="x", expand=True, padx=(0 if v in self.dots else 12, 0))
+            parts.append(lbl)
+            if chosen:
+                tick = ctk.CTkLabel(row, text="✓", font=font(15, "bold"), text_color=LIGHT_GREEN, width=20)
+                tick.pack(side="right", padx=(0, 12))
+                parts.append(tick)
+            base = IMAGE_BG if chosen else "#FFFFFF"
+            for w in parts:
+                w.configure(cursor="hand2")
+                w.bind("<Button-1>", lambda _e, v=v: self._pick(v), add="+")
+                w.bind("<Enter>", lambda _e, r=row: r.configure(fg_color=IMAGE_BG), add="+")
+                w.bind("<Leave>", lambda _e, r=row, b=base: r.configure(fg_color=b), add="+")
+        # right under the box, same width, on top of the fields below it
+        pop.place(in_=self, relx=0, rely=1, y=6, relwidth=1, anchor="nw")
+        pop.lift()
+        self.popup = pop
+
+    def close(self) -> None:
+        if self.popup is not None:
+            pop, self.popup = self.popup, None
+            pop.destroy()
+
+    def _pick(self, value: str) -> None:
+        self.close()
+        if value != self._value:
+            self.set(value)
+            if self.command:
+                self.command(value)
+
+    def _click_outside(self, event: Any) -> None:
+        if not self.is_open:
+            return
+        path = str(event.widget)
+        if path.startswith(str(self.popup)) or path.startswith(str(self)):
+            return                                  # the list / the box handle their own clicks
+        self.close()
 
 
 class AssetEditDialog(ctk.CTkToplevel):
@@ -348,10 +559,9 @@ class AssetEditDialog(ctk.CTkToplevel):
         self._entry(left, "brand", "Brand", a.get("brand") or "")
         self._entry(left, "serial_no", "Serial no / QR *", a.get("serial_no") or "", mono=True)
         cell = self._label(left, "Category *")
-        self.category = ctk.CTkOptionMenu(cell, values=list(CATEGORIES), command=self._on_category, height=34,
-                                          corner_radius=8, fg_color=PRIMARY, button_color=PRIMARY_HOVER,
-                                          button_hover_color=PRIMARY_HOVER, font=font(13), dropdown_font=font(13))
-        self.category.set(a.get("category", "GLASSWARE"))
+        # grey pill like the Department field of the sign-up form, with our own rounded list
+        self.category = PillSelect(cell, self, list(CATEGORIES), a.get("category", "GLASSWARE"),
+                                   command=self._on_category, dots=CATEGORY_COLORS)
         self.category.pack(fill="x")
         self.unit_label = ctk.CTkLabel(cell, text="", font=font(11), text_color=MUTED, anchor="w", height=16)
         self.unit_label.pack(fill="x")
@@ -377,12 +587,7 @@ class AssetEditDialog(ctk.CTkToplevel):
         self.glass_note.pack(fill="x")
 
         cell = self._label(right, "Status")
-        self.status = ctk.CTkSegmentedButton(
-            cell, values=[STATUS_LABELS[s] for s in STATUSES], height=36, corner_radius=18, border_width=3,
-            dynamic_resizing=False, font=font(13, "bold"), fg_color=IMAGE_BG, selected_color=PRIMARY,
-            selected_hover_color=PRIMARY_HOVER, unselected_color=IMAGE_BG, unselected_hover_color="#DEDEDE",
-            text_color=TEXT)
-        self.status.set(STATUS_LABELS[a.get("status", "ACTIVE")])
+        self.status = StatusPills(cell, a.get("status", "ACTIVE"))
         self.status.pack(fill="x")
         self.status_note = ctk.CTkLabel(cell, text="Maintenance / Faulty assets cannot be reserved.",
                                         font=font(11), text_color=MUTED, anchor="w", height=16)
@@ -394,8 +599,8 @@ class AssetEditDialog(ctk.CTkToplevel):
 
         foot = box(self)
         foot.pack(fill="x", padx=18, pady=14)
-        self.save_btn = ctk.CTkButton(foot, text="Save", height=40, width=130, corner_radius=20, fg_color=PRIMARY,
-                                      hover_color=PRIMARY_HOVER, font=font(14, "bold"), command=self.save)
+        self.save_btn = ctk.CTkButton(foot, text="Save", height=40, width=130, corner_radius=20, fg_color=LIGHT_GREEN,
+                                      hover_color=LIGHT_GREEN_HOVER, font=font(14, "bold"), command=self.save)
         self.save_btn.pack(side="right")
         ctk.CTkButton(foot, text="Cancel", height=40, width=110, corner_radius=20, fg_color=CARD,
                       border_width=1, border_color=BORDER, text_color=TEXT, hover_color="#EEEEEE",
@@ -403,11 +608,18 @@ class AssetEditDialog(ctk.CTkToplevel):
         ctk.CTkLabel(foot, text="Enter = Save  ·  Esc = Cancel", font=font(12),
                      text_color=MUTED).pack(side="left")
         self.bind("<Return>", lambda _e: self.save())
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Escape>", self._escape)
 
         self._on_category(self.category.get())
         bring_to_front(self, master)
         self.after(200, self.grab_set)                        # modal
+
+    def _escape(self, _e: Any = None) -> None:
+        """Esc closes the open Category list first, then the window."""
+        if self.category.is_open:
+            self.category.close()
+        else:
+            self.destroy()
 
     # --- form pieces -------------------------------------------------------
     @staticmethod
@@ -446,7 +658,7 @@ class AssetEditDialog(ctk.CTkToplevel):
                                 "serial_no": self.vars["serial_no"].get().strip(),
                                 "category": cat, "unit": UNIT_OF[cat],
                                 "photo_url": self.vars["photo_url"].get().strip() or None,
-                                "status": STATUSES[[STATUS_LABELS[s] for s in STATUSES].index(self.status.get())]}
+                                "status": self.status.get()}
         if not data["name"] or not data["serial_no"]:
             raise ValueError("Name and serial number are required.")
         for key in self.NUMERIC:
