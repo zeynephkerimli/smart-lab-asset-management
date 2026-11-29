@@ -23,6 +23,7 @@ Sections (each member edits only their own section, Risk R1):
 from __future__ import annotations
 
 import secrets
+import time
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
@@ -218,11 +219,14 @@ class HomeService:
         return self.base._call(func, *args, **kwargs)
 
     # ---- badges on the left menu ---------------------------------------
-    def badges(self, user: dict) -> dict[str, int]:
+    def badges(self, user: dict, known: Optional[dict] = None) -> dict[str, int]:
+        """known: counts the caller already has (no need to ask the database again)."""
         uid, role = user["user_id"], user["role"]
+        known = known or {}
         out = {"inbox": self._call(lambda: self.db.get_unread_count(uid))}
         if role == "INSTRUCTOR":
-            out["approvals"] = len(self._call(lambda: self.db.get_pending_approvals(uid)))
+            out["approvals"] = known["approvals"] if "approvals" in known else \
+                len(self._call(lambda: self.db.get_pending_approvals(uid)))
         if role == "LAB_ADMIN":
             out["alerts"] = len(self._call(self.db.get_stock_alerts))
             out["petitions"] = len(self._call(lambda: self.db.get_feedback(status="OPEN")))
@@ -234,7 +238,9 @@ class HomeService:
         loader = {"UNDERGRAD": self._undergrad, "GRAD": self._graduate,
                   "INSTRUCTOR": self._instructor, "LAB_ADMIN": self._lab_admin}[role]
         data = loader(user)
-        data["badges"] = self.badges(user)
+        # the instructor's Home already loaded the waiting requests: reuse their number
+        known = {"approvals": data["recents_total"]} if role == "INSTRUCTOR" else None
+        data["badges"] = self.badges(user, known)
         return data
 
     def _my_reservations(self, user: dict, limit: int = 4) -> tuple[list[dict], int]:
@@ -242,10 +248,13 @@ class HomeService:
         # newest first from the database; show the ones that still need something first
         order = {"CHECKED_IN": 0, "APPROVED": 1, "PENDING_APPROVAL": 2, "REPORTED": 3}
         rows = sorted(rows, key=lambda r: order.get(r["status"], 9))
+        shown = rows[:limit]
+        # ONE query for the items of all shown reservations (not one query per reservation)
+        items = self._call(lambda: self.db.get_reservation_items_many(
+            [r["reservation_id"] for r in shown]))
         out = []
-        for r in rows[:limit]:
-            items = self._call(lambda: self.db.get_reservation_items(r["reservation_id"]))
-            bench, materials = split_items(items)
+        for r in shown:
+            bench, materials = split_items(items.get(r["reservation_id"], []))
             out.append({**r, "bench": bench, "materials": materials})
         return out, len(rows)
 
@@ -255,12 +264,11 @@ class HomeService:
         sessions = []
         for week in (today, today + timedelta(days=7)):          # this week + next week
             sessions += self._call(lambda w=week: self.db.get_week_sessions(user["user_id"], w))
-        cache: dict[int, list] = {}
+        # ONE query for the materials of all templates on the cards
+        mats = self._call(lambda: self.db.get_template_materials_many(
+            {s["template_id"] for s in sessions}))
         for s in sessions:
-            if s["template_id"] not in cache:
-                cache[s["template_id"]] = self._call(
-                    lambda t=s["template_id"]: self.db.get_template_materials(t))
-            s["materials"] = split_items(cache[s["template_id"]])[1]
+            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
         return {"recents": recents, "recents_total": total, "grid": sessions}
 
     def _graduate(self, user: dict) -> dict:
@@ -271,9 +279,10 @@ class HomeService:
     def _instructor(self, user: dict) -> dict:
         uid = user["user_id"]
         pending = self._call(lambda: self.db.get_pending_approvals(uid))
+        p_items = self._call(lambda: self.db.get_reservation_items_many(
+            [p["reservation_id"] for p in pending[:4]]))
         for p in pending[:4]:
-            p["materials"] = split_items(self._call(
-                lambda r=p["reservation_id"]: self.db.get_reservation_items(r)))[1]
+            p["materials"] = split_items(p_items.get(p["reservation_id"], []))[1]
         pending_per_session: dict[int, int] = {}
         for p in pending:
             pending_per_session[p["session_id"]] = pending_per_session.get(p["session_id"], 0) + 1
@@ -285,14 +294,15 @@ class HomeService:
         order = {"CHECKED_IN": 0, "APPROVED": 1, "COMPLETED": 2}
         sessions.sort(key=lambda s: (order.get(s["status"], 9), s["start_time"]))
         sessions = sessions[:12]
-        cache: dict[int, list] = {}
+        # two queries for all cards: the sessions' items and the templates' materials
+        s_items = self._call(lambda: self.db.get_reservation_items_many(
+            [s["session_id"] for s in sessions]))
+        mats = self._call(lambda: self.db.get_template_materials_many(
+            {s["template_id"] for s in sessions}))
         for s in sessions:
-            items = self._call(lambda sid=s["session_id"]: self.db.get_reservation_items(sid))
+            items = s_items.get(s["session_id"], [])
             s["total_benches"] = sum(1 for i in items if is_bench(i["name"]))
-            if s["template_id"] not in cache:
-                cache[s["template_id"]] = self._call(
-                    lambda t=s["template_id"]: self.db.get_template_materials(t))
-            s["materials"] = split_items(cache[s["template_id"]])[1]
+            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
             s["pending"] = pending_per_session.get(s["session_id"], 0)
             s["reported"] = 0
             if s["status"] == "CHECKED_IN":
@@ -415,9 +425,13 @@ class ReservationService:
     books benches/materials, instructor creates a session from a template and
     approves the join requests (FR-03, FR-04, FR-05, FR-06, FR-11)."""
 
+    TEMPLATES_TTL = 300            # seconds the template list is kept before asking the database again
+
     def __init__(self, base: AuthService):
         self.base = base
         self._materials: dict[int, list] = {}
+        self._templates: Optional[list[dict]] = None
+        self._templates_at = 0.0
 
     @property
     def db(self):
@@ -428,13 +442,23 @@ class ReservationService:
 
     # ---- templates / assets (shared by the forms) -----------------------
     def templates(self) -> list[dict]:
-        return self._call(self.db.get_templates)
+        """Template list, kept for 5 minutes (templates rarely change)."""
+        if self._templates is None or time.monotonic() - self._templates_at > self.TEMPLATES_TTL:
+            self._templates = self._call(self.db.get_templates)
+            self._templates_at = time.monotonic()
+        return self._templates
 
     def template_materials(self, template_id: int) -> list[dict]:
         if template_id not in self._materials:
             self._materials[template_id] = self._call(
                 lambda: self.db.get_template_materials(template_id))
         return self._materials[template_id]
+
+    def _prefetch_materials(self, template_ids) -> None:
+        """Load the materials of all templates not loaded yet in ONE query."""
+        missing = {t for t in template_ids if t not in self._materials}
+        if missing:
+            self._materials.update(self._call(lambda: self.db.get_template_materials_many(missing)))
 
     def assets(self) -> list[dict]:
         return [a for a in self._call(self.db.get_assets) if not is_bench(a["name"])]
@@ -446,8 +470,9 @@ class ReservationService:
         return self._call(lambda: self.db.get_free_benches(start, end))
 
     def availability(self, asset_ids, start: datetime, end: datetime) -> dict[int, float]:
-        return {a: self._call(lambda a=a: self.db.get_available_qty(a, start, end))
-                for a in asset_ids}
+        ids = list(asset_ids)               # ONE query for all assets
+        avail = self._call(lambda: self.db.get_available_qty_many(ids, start, end))
+        return {a: avail.get(a, 0.0) for a in ids}
 
     # ---- UNDERGRAD: Lab Sessions tab ------------------------------------
     def week_sessions(self, user: dict) -> list[dict]:
@@ -456,23 +481,28 @@ class ReservationService:
         for week, day in ((0, today), (1, today + timedelta(days=7))):
             for s in self._call(lambda d=day: self.db.get_week_sessions(user["user_id"], d)):
                 s["week"] = week
-                s["materials"] = split_items(self.template_materials(s["template_id"]))[1]
                 out.append(s)
+        self._prefetch_materials(s["template_id"] for s in out)
+        for s in out:
+            s["materials"] = split_items(self.template_materials(s["template_id"]))[1]
         return out
 
     def session_detail(self, user: dict, session: dict) -> dict:
         """Benches of the session with their state (free / taken / mine) + the
         materials every student gets from the template."""
         sid = session["session_id"]
-        items = self._call(lambda: self.db.get_reservation_items(sid))
+        members = [m for m in self._call(lambda: self.db.get_session_members(sid))
+                   if m["status"] in ACTIVE_MEMBER]
+        # ONE query for the items of the session and of all its students
+        all_items = self._call(lambda: self.db.get_reservation_items_many(
+            [sid] + [m["reservation_id"] for m in members]))
+        items = all_items.get(sid, [])
         benches = [{"asset_id": i["asset_id"], "name": i["name"], "state": "free"}
                    for i in items if is_bench(i["name"])]
         devices = [i["name"] for i in items if not is_bench(i["name"])]
         by_id = {b["asset_id"]: b for b in benches}
-        for m in self._call(lambda: self.db.get_session_members(sid)):
-            if m["status"] not in ACTIVE_MEMBER:
-                continue
-            for it in self._call(lambda r=m["reservation_id"]: self.db.get_reservation_items(r)):
+        for m in members:
+            for it in all_items.get(m["reservation_id"], []):
                 if it["asset_id"] in by_id:
                     by_id[it["asset_id"]]["state"] = ("mine" if m["user_id"] == user["user_id"]
                                                       else "taken")
@@ -510,10 +540,12 @@ class ReservationService:
         rows = [r for r in rows if r["status"] not in ("CANCELLED", "REJECTED")]
         now = datetime.now().astimezone()
         rows.sort(key=lambda r: (r["end_time"] < now, abs((r["start_time"] - now).total_seconds())))
+        shown = rows[:limit]
+        items = self._call(lambda: self.db.get_reservation_items_many(   # ONE query for all
+            [r["reservation_id"] for r in shown]))
         out = []
-        for r in rows[:limit]:
-            bench, mats = split_items(self._call(
-                lambda i=r["reservation_id"]: self.db.get_reservation_items(i)))
+        for r in shown:
+            bench, mats = split_items(items.get(r["reservation_id"], []))
             out.append({**r, "bench": bench, "materials": mats})
         return out
 
@@ -561,13 +593,16 @@ class ReservationService:
         return sessions
 
     def session_roster(self, session_id: int) -> dict:
-        items = self._call(lambda: self.db.get_reservation_items(session_id))
+        rows = [m for m in self._call(lambda: self.db.get_session_members(session_id))
+                if m["status"] not in ("REJECTED", "CANCELLED")]
+        # ONE query for the items of the session and of all its students
+        all_items = self._call(lambda: self.db.get_reservation_items_many(
+            [session_id] + [m["reservation_id"] for m in rows]))
+        items = all_items.get(session_id, [])
         bench_ids = {i["asset_id"] for i in items if is_bench(i["name"])}
         members = []
-        for m in self._call(lambda: self.db.get_session_members(session_id)):
-            if m["status"] in ("REJECTED", "CANCELLED"):
-                continue
-            its = self._call(lambda r=m["reservation_id"]: self.db.get_reservation_items(r))
+        for m in rows:
+            its = all_items.get(m["reservation_id"], [])
             bench = next((i["name"] for i in its if i["asset_id"] in bench_ids or is_bench(i["name"])), "")
             members.append({**m, "bench": bench})
         members.sort(key=lambda m: (m["status"] != "PENDING_APPROVAL", m["bench"] or "~", m["full_name"]))
