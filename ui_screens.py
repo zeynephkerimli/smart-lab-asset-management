@@ -2352,6 +2352,22 @@ class StepPage(MenuPage):
         self.notice.show(str(exc), "error", after=self.winfo_children()[0])
         self.app.content._parent_canvas.yview_moveto(0)
 
+    def cached_task(self, key: tuple, work: Callable, on_ok: Callable) -> None:
+        """Speed: show the data kept from the last visit at once (no "Loading…"), then load
+        fresh data in the background and redraw ONLY if something changed."""
+        cache = self.app.page_cache
+        had = key in cache
+        if had:
+            on_ok(cache[key])
+
+        def fresh(data) -> None:
+            changed = not had or cache.get(key) != data
+            cache[key] = data
+            if changed:
+                on_ok(data)
+        # with data already on screen, a failed refresh is not shown as an error
+        self.app.run_task(work, fresh, (lambda _e: None) if had else self.failed, owner=self)
+
 
 # ---------------------------------------------------------------------
 # Lab Sessions — UNDERGRADUATE: pick a session, choose a bench, send the request (FR-06)
@@ -2381,9 +2397,11 @@ class StudentSessionsPage(StepPage):
 
         def load():
             return logic.week_sessions(self.user), {t["template_id"]: t for t in logic.templates()}
-        self.app.run_task(load, self._loaded, self.failed, owner=self)
+        self.cached_task(("sessions", self.user["user_id"]), load, self._loaded)
 
     def _loaded(self, data) -> None:
+        if getattr(self, "selected", None):          # redraw with fresh data: keep the open session
+            self.want = self.selected["session_id"]
         self.sessions, self.templates = data
         pick = None
         for s in self.sessions:
@@ -2463,8 +2481,9 @@ class StudentSessionsPage(StepPage):
         for w in self.detail.winfo_children():
             w.destroy()
         text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
-        self.app.run_task(lambda: self.app.reservations.session_detail(self.user, s),
-                          lambda d: self._show(s, d), self.failed, owner=self)
+        self.cached_task(("session_detail", self.user["user_id"], s["session_id"]),
+                         lambda: self.app.reservations.session_detail(self.user, s),
+                         lambda d: self._show(s, d))
 
     def _show(self, s: dict, d: dict) -> None:
         if self.selected is not s:
@@ -3125,10 +3144,12 @@ class ApprovalsPage(StepPage):
         self.detail.pack(fill="both", expand=True, padx=26, pady=20)
         text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
         self.selected: Optional[dict] = None
-        self.app.run_task(lambda: self.app.reservations.approvals_overview(self.user), self._loaded,
-                          self.failed, owner=self)
+        self.cached_task(("approvals", self.user["user_id"]),
+                         lambda: self.app.reservations.approvals_overview(self.user), self._loaded)
 
     def _loaded(self, sessions: list[dict]) -> None:
+        if self.selected:                            # redraw with fresh data: keep the open session
+            self.want = self.selected["session_id"]
         self.sessions = sessions
         pick = next((s for s in sessions if s["session_id"] == self.want
                      or (self.want_reservation and self.want_reservation in s["pending_ids"])), None)
@@ -3184,8 +3205,9 @@ class ApprovalsPage(StepPage):
         for w in self.detail.winfo_children():
             w.destroy()
         text(self.detail, "Loading…", 13, color=MUTED).pack(anchor="w")
-        self.app.run_task(lambda: self.app.reservations.session_roster(s["session_id"]),
-                          lambda r: self._show(s, r), self.failed, owner=self)
+        self.cached_task(("roster", s["session_id"]),
+                         lambda: self.app.reservations.session_roster(s["session_id"]),
+                         lambda r: self._show(s, r))
 
     def _show(self, s: dict, roster: dict) -> None:
         if self.selected is not s:
@@ -3357,12 +3379,17 @@ class InboxPage(StepPage):
         self.messages: list[dict] = []
         self.open_id: Optional[int] = None
         text(self.list, "Loading…", 13, color=MUTED).pack(anchor="w", padx=20)
-        self.app.run_task(lambda: self.app.home_service.inbox(self.user), self._loaded, self.failed, owner=self)
+        self.cached_task(("inbox", self.user["user_id"]),
+                         lambda: self.app.home_service.inbox(self.user), self._loaded)
 
     def _loaded(self, messages: list[dict]) -> None:
         self.messages = messages
+        for w in self.reader.winfo_children():       # a redraw with fresh data starts clean
+            w.destroy()
         self._fill()
-        first = next(iter(messages), None)
+        # keep the open message when fresh data arrives, otherwise open the newest one
+        first = next((m for m in messages if m["notification_id"] == self.open_id), None) \
+            or next(iter(messages), None)
         if first:
             self._open(first)
         else:
@@ -3701,6 +3728,9 @@ class SmartLabApp(ctk.CTk):
         self.auth = auth or AuthService()                  # business layer (models_patterns.py)
         self.home_service = HomeService(self.auth)
         self.reservations = ReservationService(self.auth)       # step 7 forms
+        self.page_cache: dict = {}            # last data of Lab Sessions / Approvals / Inbox (speed)
+        self._busy = 0                        # database tasks running right now
+        self._forget_cache_after_writes()
         self.menu_rail: Optional[MenuRail] = None
         self.home_cache: Optional[Page] = None
         self._badge_job = None
@@ -3718,6 +3748,27 @@ class SmartLabApp(ctk.CTk):
         self._setup_scrolling()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.show("start")
+        # speed: connect to the database now, while the user is still choosing how to sign in
+        # (the first connection takes about 1 s); it also loads the template list
+        self.run_task(self.reservations.templates, lambda _r: None, lambda _e: None)
+
+    def _forget_cache_after_writes(self) -> None:
+        """After anything that changes data (join, approve, new booking...), the kept page data is
+        old: forget it, so the next visit loads fresh data instead of showing the old one first."""
+        writes = {self.home_service: ("join_session", "approve", "reject", "open_session",
+                                      "restock", "set_active", "mark_all_read"),
+                  self.reservations: ("create_booking", "create_session", "approve_many")}
+        for service, names in writes.items():
+            for name in names:
+                func = getattr(service, name, None)
+                if func is None:
+                    continue
+
+                def wrapped(*args, _func=func, **kwargs):
+                    result = _func(*args, **kwargs)
+                    self.page_cache.clear()
+                    return result
+                setattr(service, name, wrapped)
 
     def _build_rail(self) -> None:
         self.rail = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=0, width=92)
@@ -3858,17 +3909,22 @@ class SmartLabApp(ctk.CTk):
         if self.current_user is None or self.menu_rail is None:
             return
         user, rail = self.current_user, self.menu_rail
+        if self._badge_job:
+            self.after_cancel(self._badge_job)
+        if self._busy:
+            # a page is loading its data: don't make it wait for the badge queries, try again in 3 s
+            self._badge_job = self.after(3000, self.refresh_badges)
+            return
 
         def done(counts):
             if rail is self.menu_rail and rail.winfo_exists():
                 rail.set_badges(counts)
         self.run_task(lambda: self.home_service.badges(user), done, lambda _e: None)
-        if self._badge_job:
-            self.after_cancel(self._badge_job)
         self._badge_job = self.after(30000, self.refresh_badges)
 
     def sign_out(self) -> None:
         self.current_user = None
+        self.page_cache.clear()               # the next user never sees this user's data
         if self._badge_job:
             self.after_cancel(self._badge_job)
             self._badge_job = None
@@ -3894,12 +3950,14 @@ class SmartLabApp(ctk.CTk):
                 result["error"] = exc
 
         thread = threading.Thread(target=target, daemon=True)
+        self._busy += 1
         thread.start()
 
         def poll():
             if thread.is_alive():
                 self.after(50, poll)
                 return
+            self._busy -= 1
             if owner is not None and (owner is not self.page or not owner.winfo_exists()):
                 return                        # the user already left this page
             if "error" in result:
