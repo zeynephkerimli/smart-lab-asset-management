@@ -129,7 +129,7 @@ class ExperimentTemplatesPage(ctk.CTkFrame):
 
         def work() -> tuple:
             thresholds = {a["asset_id"]: num(a["critical_threshold"]) for a in self.db.get_assets()}
-            return thresholds, {tid: self.db.get_template_materials(tid) for tid in ids}
+            return thresholds, self.db.get_template_materials_many(ids)     # 1 query, not one per template
 
         def done(data: tuple) -> None:
             self.thresholds, mats = data
@@ -355,13 +355,11 @@ class ExperimentTemplatesPage(ctk.CTkFrame):
         self.note.configure(text="Checking availability…")
 
         def work() -> list[Optional[float]]:
-            out: list[Optional[float]] = []
-            for m in mats:
-                try:
-                    out.append(self.db.get_available_qty(m["asset_id"], *slot))
-                except DatabaseError:
-                    out.append(None)
-            return out
+            try:                                       # 1 query for all materials
+                avail = self.db.get_available_qty_many([m["asset_id"] for m in mats], *slot)
+            except DatabaseError:
+                return [None] * len(mats)
+            return [avail.get(m["asset_id"]) for m in mats]
 
         run_async(self, self.run_task, work, lambda avail: self._safe(self._fill_table, tid, slot, avail),
                   lambda exc: self.note.configure(text=f"Cannot check availability: {exc}"))

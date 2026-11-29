@@ -349,6 +349,19 @@ class Database:
                         (asset_id, start, end, reservation_id, session_id))
         return float(row["qty"]) if row and row["qty"] is not None else 0.0
 
+    def get_available_qty_many(self, asset_ids: Iterable[int], start: datetime,
+                               end: datetime) -> dict[int, float]:
+        """get_available_qty for many assets in ONE query: {asset_id: available qty}."""
+        ids = list(dict.fromkeys(int(i) for i in asset_ids))
+        if not ids:
+            return {}
+        rows = self._all(
+            """SELECT a.asset_id, fn_available_qty(a.asset_id, %s, %s, NULL, NULL) AS qty
+               FROM unnest(%s::int[]) AS a(asset_id)""",
+            (start, end, ids),
+        )
+        return {r["asset_id"]: float(r["qty"]) if r["qty"] is not None else 0.0 for r in rows}
+
     def get_free_benches(self, start: datetime, end: datetime,
                          session_id: Optional[int] = None) -> list[dict]:
         """FR-11: lab benches (DEVICE assets 'Lab Bench ...') free in [start, end).
@@ -381,6 +394,28 @@ class Database:
                ORDER BY a.category, a.name""",
             (template_id,),
         )
+
+    def get_template_materials_many(self, template_ids: Iterable[int]) -> dict[int, list[dict]]:
+        """get_template_materials for many templates in ONE query.
+        Returns {template_id: [material rows]}; a template without materials gets []."""
+        ids = list(dict.fromkeys(int(i) for i in template_ids))
+        if not ids:
+            return {}
+        rows = self._all(
+            """SELECT t.template_id, a.asset_id, a.name, a.serial_no, a.category, a.unit,
+                      a.current_stock, a.status, m.qty::numeric AS qty
+               FROM experiment_templates t
+               CROSS JOIN LATERAL jsonb_to_recordset(t.default_materials)
+                    AS m(serial_no text, qty numeric)
+               JOIN assets a ON a.serial_no = m.serial_no
+               WHERE t.template_id = ANY(%s)
+               ORDER BY t.template_id, a.category, a.name""",
+            (ids,),
+        )
+        out: dict[int, list[dict]] = {tid: [] for tid in ids}
+        for r in rows:
+            out[r.pop("template_id")].append(r)
+        return out
 
     # ------------------------------------------------------------------
     # Reservations — FR-04, FR-05, FR-06, FR-11, BR-01, BR-03, BR-06
@@ -455,6 +490,24 @@ class Database:
                ORDER BY a.category, a.name""",
             (reservation_id,),
         )
+
+    def get_reservation_items_many(self, reservation_ids: Iterable[int]) -> dict[int, list[dict]]:
+        """get_reservation_items for many reservations in ONE query.
+        Returns {reservation_id: [item rows]}; a reservation without items gets []."""
+        ids = list(dict.fromkeys(int(i) for i in reservation_ids))
+        if not ids:
+            return {}
+        rows = self._all(
+            """SELECT i.*, a.name, a.serial_no, a.category, a.unit, a.current_stock
+               FROM reservation_items i JOIN assets a ON a.asset_id = i.asset_id
+               WHERE i.reservation_id = ANY(%s)
+               ORDER BY i.reservation_id, a.category, a.name""",
+            (ids,),
+        )
+        out: dict[int, list[dict]] = {rid: [] for rid in ids}
+        for r in rows:
+            out[r["reservation_id"]].append(r)
+        return out
 
     def get_user_reservations(self, user_id: int) -> list[dict]:
         return self._all(
