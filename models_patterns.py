@@ -967,8 +967,9 @@ class CheckInService:
         self._check_window(res)
         return res, self._check_item(reservation_id, scanned_serial)
 
-    def _own_session(self, session_id: int, instructor: dict) -> dict:
-        session = self.db.get_reservation(session_id)
+    def _own_session(self, session_id: int, instructor: dict, session: Optional[dict] = None) -> dict:
+        """session: the row the screen already loaded (saves one query); None -> read it."""
+        session = session or self.db.get_reservation(session_id)
         if session is None or session["session_id"] is not None or session["purpose"] != "COURSE":
             raise ValidationError("Not a valid lab session.")
         if session["user_id"] != instructor["user_id"]:
@@ -982,9 +983,10 @@ class CheckInService:
         self._own_session(res["session_id"], instructor)
         return res
 
-    def own_label(self, reservation_id: int) -> dict:
-        """The item whose QR the user scans: the lab bench (or the first device)."""
-        items = self.db.get_reservation_items(reservation_id)
+    def own_label(self, reservation_id: int, items: Optional[list[dict]] = None) -> dict:
+        """The item whose QR the user scans: the lab bench (or the first device).
+        items: the reservation's items if the screen already loaded them (saves one query)."""
+        items = items if items is not None else self.db.get_reservation_items(reservation_id)
         if not items:
             raise ValidationError("The reservation has no items.")
         devices = [i for i in items if i["category"] == "DEVICE"]
@@ -1020,8 +1022,8 @@ class CheckInService:
         return self.check_in(found["reservation_id"], user, scanned_serial, safety_confirmed)
 
     # ---- 3. instructor: live attendance
-    def attendance(self, session_id: int, instructor: dict) -> list[dict]:
-        self._own_session(session_id, instructor)
+    def attendance(self, session_id: int, instructor: dict, session: Optional[dict] = None) -> list[dict]:
+        self._own_session(session_id, instructor, session)
         return self.db.get_session_members(session_id)
 
     def remove_from_session(self, reservation_id: int, instructor: dict) -> dict:
@@ -1043,11 +1045,13 @@ class CheckInService:
         return self.db.approve_reservation(reservation_id, instructor["user_id"])
 
     # ---- what the student screen shows
-    def student_state(self, reservation_id: int) -> tuple[str, str]:
+    def student_state(self, reservation_id: int, res: Optional[dict] = None,
+                      session: Optional[dict] = None) -> tuple[str, str]:
         """(state, message). States: PENDING, CANCELLED, CLOSED, WAITING_SESSION, READY,
-        IN, REPORTED, DONE. Read from the database every time."""
+        IN, REPORTED, DONE. res / session: rows the screen already loaded (saves queries);
+        None -> read from the database."""
         from lab_rules import checkin_window_text, checkout_opens_at
-        res = self.db.get_reservation(reservation_id)
+        res = res or self.db.get_reservation(reservation_id)
         st = res["status"]
         if st == "PENDING_APPROVAL":
             if res["session_id"]:
@@ -1072,7 +1076,7 @@ class CheckInService:
         is_open, text = checkin_window_text(res["start_time"], res["end_time"], self.now())
         if not is_open:
             return "CLOSED", text
-        if res["session_id"] and self.db.get_reservation(res["session_id"])["status"] != "CHECKED_IN":
+        if res["session_id"] and (session or self.db.get_reservation(res["session_id"]))["status"] != "CHECKED_IN":
             return "WAITING_SESSION", ("The instructor has not opened the session yet. "
                                        "This page checks again every 15 seconds.")
         return "READY", text

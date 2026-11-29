@@ -9,6 +9,9 @@ Only uses the menu tabs that already exist in ui_screens.py (no new menu item):
                                                             live attendance, combined Check-Out)
     alerts     LAB_ADMIN            StockAlertsScreen      (Observer: stock / breakage alerts and
                                                             the items broken at Check-Out)
+    feedback   UNDERGRAD, GRAD,     FeedbackScreen         (member3_feedback.py, step 11)
+               INSTRUCTOR
+    petitions  LAB_ADMIN            PetitionsScreen        (member3_feedback.py, step 11)
 
 Same look as the team's screens (ui_screens.py / inventory_common.py tokens).
 UI only: the rules are in models_patterns.py (section 4) and lab_rules.py. Every
@@ -41,6 +44,12 @@ from ui_screens import (BORDER, CORAL, FIELD, FIELD_HOVER, LGREEN, MOSS, MOSS_HO
 from ui_screens import font as _team_font
 
 SEP = "  ·  "
+
+# Font sizes, same as the Home page (ui_screens.HomePage / HomeCard):
+# card titles 16, normal text 14, small grey text 13, tags 12.
+TEXT_SIZE = 14
+SMALL_SIZE = 13
+TAG_SIZE = 12
 
 
 @lru_cache(maxsize=None)
@@ -113,7 +122,7 @@ def card_title(parent, title: str, sub: str = "", icon_name: Optional[str] = Non
                  image=icon(icon_name, MOSS, 20) if icon_name else None, compound="left",
                  anchor="w").pack(side="left")
     if sub:
-        ctk.CTkLabel(parent, text=sub, font=font(13), text_color=MUTED, anchor="w", justify="left",
+        ctk.CTkLabel(parent, text=sub, font=font(SMALL_SIZE), text_color=MUTED, anchor="w", justify="left",
                      wraplength=620).pack(fill="x", padx=18, pady=(2, 0))
     return head
 
@@ -136,16 +145,17 @@ def list_item(parent, title: str, sub: str, active: bool, command: Callable, tag
     item.pack(fill="x", padx=12, pady=4)
     top = box(item)
     top.pack(fill="x", padx=12, pady=(8, 0))
-    ctk.CTkLabel(top, text=title, font=font(13, bold=True), text_color=TEXT, anchor="w").pack(side="left")
+    ctk.CTkLabel(top, text=title, font=font(TEXT_SIZE, bold=True), text_color=TEXT, anchor="w").pack(side="left")
     if tag:
-        badge(top, tag[0], tag[1], size=11).pack(side="right")
-    ctk.CTkLabel(item, text=sub, font=font(12), text_color=MUTED, anchor="w").pack(fill="x", padx=12, pady=(0, 8))
+        badge(top, tag[0], tag[1], size=TAG_SIZE).pack(side="right")
+    ctk.CTkLabel(item, text=sub, font=font(SMALL_SIZE), text_color=MUTED, anchor="w").pack(fill="x", padx=12,
+                                                                                         pady=(0, 8))
     for w in (item, top, *item.winfo_children(), *top.winfo_children()):
         w.bind("<Button-1>", lambda _e: command(), add="+")
 
 
 def note(parent, text: str) -> None:
-    ctk.CTkLabel(parent, text=text, font=font(12), text_color=MUTED, justify="left", anchor="w",
+    ctk.CTkLabel(parent, text=text, font=font(SMALL_SIZE), text_color=MUTED, justify="left", anchor="w",
                  wraplength=250).pack(fill="x", padx=16, pady=(4, 14))
 
 
@@ -155,7 +165,7 @@ def status_line(parent, text: str, kind: str = "info") -> None:
     name = {"ok": "check", "error": "alert", "wait": "bell"}.get(kind, "key")
     line = ctk.CTkFrame(parent, fg_color=bg, corner_radius=8)
     line.pack(fill="x", padx=18, pady=(10, 4))
-    ctk.CTkLabel(line, text=f"  {text}", image=icon(name, fg, 18), compound="left", font=font(13, bold=True),
+    ctk.CTkLabel(line, text=f"  {text}", image=icon(name, fg, 18), compound="left", font=font(TEXT_SIZE, bold=True),
                  text_color=fg, anchor="w", justify="left", wraplength=600).pack(fill="x", padx=12, pady=9)
 
 
@@ -178,8 +188,8 @@ def stepper(parent, labels: list[str], active: int, failed: bool = False) -> Non
 def kv(parent, key: str, value: str) -> None:
     r = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=17)
     r.pack(fill="x", padx=18, pady=3)
-    ctk.CTkLabel(r, text=key, font=font(12), text_color=MUTED).pack(side="left", padx=14, pady=6)
-    ctk.CTkLabel(r, text=value, font=font(13, bold=True), text_color=TEXT).pack(side="right", padx=14)
+    ctk.CTkLabel(r, text=key, font=font(SMALL_SIZE), text_color=MUTED).pack(side="left", padx=14, pady=6)
+    ctk.CTkLabel(r, text=value, font=font(TEXT_SIZE, bold=True), text_color=TEXT).pack(side="right", padx=14)
 
 
 def secondary_button(parent, text: str, command: Callable, **kw) -> ctk.CTkButton:
@@ -222,15 +232,30 @@ def numbers_only(pill, maximum, decimals: bool) -> None:
     pill.entry.configure(validate="key", validatecommand=(pill.entry.register(allowed), "%P"))
 
 
-def scan_choices(db, reservation_id: int, own: dict) -> list[tuple[str, Optional[str]]]:
-    """Labels the simulated camera can 'see': the right one, a wrong one, an unreadable one."""
-    serials = {i["serial_no"] for i in db.get_reservation_items(reservation_id)}
+def scan_choices(db, reservation_id: int, own: dict,
+                 items: Optional[list[dict]] = None) -> list[tuple[str, Optional[str]]]:
+    """Labels the simulated camera can 'see': the right one, a wrong one, an unreadable one.
+    items: the reservation's items if they are already loaded (saves one query)."""
+    items = items if items is not None else db.get_reservation_items(reservation_id)
+    serials = {i["serial_no"] for i in items}
     other = next((a for a in db.get_assets(own["category"]) if a["serial_no"] not in serials), None)
     out = [(f"Your label: {own['name']} ({own['serial_no']})", own["serial_no"])]
     if other:
         out.append((f"Wrong label: {other['name']} ({other['serial_no']})", other["serial_no"]))
     out.append(("Dirty / scratched label (unreadable)", None))
     return out
+
+
+def items_of_many(db, reservation_ids: list[int]) -> dict[int, list[dict]]:
+    """Items of many reservations: {reservation_id: [items]}.
+    Uses Member 1's get_reservation_items_many (ONE query) when database.py has it,
+    otherwise falls back to one query per reservation (older database.py)."""
+    if not reservation_ids:
+        return {}
+    many = getattr(db, "get_reservation_items_many", None)
+    if many is not None:
+        return many(reservation_ids)
+    return {rid: db.get_reservation_items(rid) for rid in reservation_ids}
 
 
 class ScanBox:
@@ -383,13 +408,18 @@ class StudentCheckInScreen(Member3Screen):
             self.selected = rows[0]["reservation_id"] if rows else None
         data = {"rows": rows, "res": None}
         if self.selected:
+            # Speed-up plan: every row is read ONCE and handed to the helpers
+            # (before: 8-9 queries, now 4-5; each query is ~0.24 s to Neon).
             rid = self.selected
             res = self.db.get_reservation(rid)
-            own = self.svc.checkin.own_label(rid)
-            data.update(res=res, items=self.db.get_reservation_items(rid), own=own,
-                        state=self.svc.checkin.student_state(rid),
-                        teacher=self.db.get_reservation(res["session_id"])["owner"] if res["session_id"] else None,
-                        choices=scan_choices(self.db, rid, own))
+            items = self.db.get_reservation_items(rid)
+            session = self.db.get_reservation(res["session_id"]) if res["session_id"] else None
+            own = self.svc.checkin.own_label(rid, items)
+            state = self.svc.checkin.student_state(rid, res, session)
+            data.update(res=res, items=items, own=own, state=state,
+                        teacher=session["owner"] if session else None,
+                        # the scanner list is only needed while the student can scan
+                        choices=scan_choices(self.db, rid, own, items) if state[0] == "READY" else [])
         return data
 
     def render(self, d: dict) -> None:
@@ -578,16 +608,21 @@ class InstructorSessionScreen(Member3Screen):
             self.selected = rows[0]["reservation_id"] if rows else None
         data = {"rows": rows, "session": None}
         if self.selected:
+            # Speed-up plan: the session and its items are read ONCE, and the benches of all
+            # students come in ONE query (before: 8 + one query per student).
             sid = self.selected
             session = self.db.get_reservation(sid)
-            benches = [i for i in self.db.get_reservation_items(sid) if is_bench(i["name"])]
-            members = self.svc.checkin.attendance(sid, self.user)          # live, from the database
+            items = self.db.get_reservation_items(sid)
+            benches = [i for i in items if is_bench(i["name"])]
+            members = self.svc.checkin.attendance(sid, self.user, session)  # live, from the database
+            member_items = items_of_many(self.db, [m["reservation_id"] for m in members])
             for m in members:
-                m["bench"] = next((i["serial_no"] for i in self.db.get_reservation_items(m["reservation_id"])
+                m["bench"] = next((i["serial_no"] for i in member_items.get(m["reservation_id"], [])
                                    if is_bench(i["name"])), "-")
-            own = benches[0] if benches else self.svc.checkin.own_label(sid)
+            own = benches[0] if benches else self.svc.checkin.own_label(sid, items)
             data.update(session=session, benches=benches, members=members, own=own,
-                        choices=scan_choices(self.db, sid, own),
+                        # the scanner list is only needed before the session is opened
+                        choices=scan_choices(self.db, sid, own, items) if session["status"] == "APPROVED" else [],
                         reports=self.db.get_session_reports(sid) if session["status"] == "CHECKED_IN" else [])
         return data
 
@@ -772,14 +807,16 @@ class StockAlertsScreen(Member3Screen):
     def render(self, d: dict) -> None:
         left, right = columns(self.body)
         rules = card(left)
-        card_title(rules, "Alert rules", "Same rules as v_stock_alerts")
-        note(rules, "Low stock: glassware or chemical stock is at or below its critical threshold.\n\n"
-                    "Breakage limit: a glassware item reached its breakage limit.\n\n"
-                    "After every confirmed Check-Out the Observer checks these rules again.")
+        card_title(rules, "Alert rules", "The system checks these automatically.")
+        note(rules, "Low stock: a glassware or chemical item has reached its critical stock level.\n\n"
+                    "Breakage limit: a glassware item has been broken too many times.\n\n"
+                    "Out of service: a device is in maintenance or marked faulty.\n\n"
+                    "The list is checked again after every confirmed Check-Out.\n\n"
+                    "Click an alert to open that item in Inventory.")
         where = card(left)
         card_title(where, "Broken items")
-        note(where, "A broken piece reported at Check-Out is saved in 3 places:\n\n"
-                    "• the item's breakage count (the alert above when the limit is reached),\n"
+        note(where, "A piece broken at Check-Out is saved in 3 places:\n\n"
+                    "• the breakage count of the item (an alert when it reaches the limit),\n"
                     "• the item's history in Inventory (BROKEN),\n"
                     "• a Fault / damage record (Petitions page).")
 
@@ -787,12 +824,7 @@ class StockAlertsScreen(Member3Screen):
         card_title(now_card, "Needs attention now", f"{len(d['alerts'])} alert(s)", "bell")
         box(now_card, height=6).pack()
         for a in d["alerts"]:
-            r = ctk.CTkFrame(now_card, fg_color=FIELD, corner_radius=8)
-            r.pack(fill="x", padx=18, pady=3)
-            text, colors = self.KIND.get(a["alert_type"], (a["alert_type"], GREY_TAG))
-            badge(r, text, colors, size=11).pack(side="left", padx=(10, 8), pady=8)
-            ctk.CTkLabel(r, text=a["name"], font=font(13, bold=True), text_color=TEXT).pack(side="left")
-            ctk.CTkLabel(r, text=a["message"], font=font(12), text_color=MUTED).pack(side="right", padx=12)
+            self.alert_row(now_card, a)
         if not d["alerts"]:
             note(now_card, "No alerts. Every stock level is fine.")
         box(now_card, height=14).pack()
@@ -803,7 +835,8 @@ class StockAlertsScreen(Member3Screen):
             card_title(run, "Sent by the Observer (since the app started)", f"{len(log)} message(s)")
             box(run, height=6).pack()
             for m in reversed(log):
-                ctk.CTkLabel(run, text=f"• {m}", font=font(12), text_color=TEXT, anchor="w").pack(fill="x", padx=18)
+                ctk.CTkLabel(run, text=f"• {m}", font=font(SMALL_SIZE), text_color=TEXT, anchor="w"
+                             ).pack(fill="x", padx=18)
             box(run, height=14).pack()
 
         new = [b for b in d["broken"] if b["status"] == "OPEN"]
@@ -821,9 +854,28 @@ class StockAlertsScreen(Member3Screen):
             self.broken_row(broken, b)
         box(broken, height=14).pack()
 
+    def alert_row(self, parent, a: dict) -> None:
+        """One alert. The whole row is clickable: it opens the item in Inventory."""
+        r = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=8, border_width=1, border_color=FIELD,
+                         cursor="hand2")
+        r.pack(fill="x", padx=18, pady=3)
+        text, colors = self.KIND.get(a["alert_type"], (a["alert_type"], GREY_TAG))
+        badge(r, text, colors, size=TAG_SIZE).pack(side="left", padx=(10, 8), pady=9)
+        ctk.CTkLabel(r, text=a["name"], font=font(TEXT_SIZE, bold=True), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(r, text="Open in Inventory  \u203a", font=font(SMALL_SIZE, bold=True),
+                     text_color=MOSS).pack(side="right", padx=(8, 12))
+        ctk.CTkLabel(r, text=a["message"], font=font(SMALL_SIZE), text_color=MUTED).pack(side="right", padx=8)
+
+        def open_item(_e=None):
+            self.go("inventory", asset={"asset_id": a["asset_id"]})
+        for w in (r, *r.winfo_children()):
+            w.bind("<Button-1>", open_item, add="+")
+            w.bind("<Enter>", lambda _e: r.configure(border_color=MOSS), add="+")
+            w.bind("<Leave>", lambda _e: r.configure(border_color=FIELD), add="+")
+
     def mark_all_seen(self, new: list[dict]) -> None:
         """All NEW records -> IN_REVIEW ("seen"), with the existing update_feedback_status.
-        Resolving them stays on the Petitions page (Member 2)."""
+        Resolving them stays on the Petitions page (member3_feedback.py)."""
         ids = [b["report_id"] for b in new]
 
         def work():
@@ -837,15 +889,15 @@ class StockAlertsScreen(Member3Screen):
         r.pack(fill="x", padx=18, pady=3)
         top = box(r)
         top.pack(fill="x", padx=12, pady=(8, 0))
-        ctk.CTkLabel(top, text=b["title"], font=font(13, bold=True), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(top, text=b["title"], font=font(TEXT_SIZE, bold=True), text_color=TEXT).pack(side="left")
         text, colors = self.STATUS.get(b["status"], (b["status"].title(), GREY_TAG))
-        badge(top, text, colors, size=11).pack(side="right")
+        badge(top, text, colors, size=TAG_SIZE).pack(side="right")
         bottom = box(r)
         bottom.pack(fill="x", padx=12, pady=(0, 8))
         meta = f"By {b['full_name']}{SEP}{local(b['created_at']):%d.%m.%Y %H:%M}"
         if b.get("category") == "GLASSWARE":
             meta += f"{SEP}breakage {b['breakage_count']} / {b['breakage_threshold']}"
-        ctk.CTkLabel(bottom, text=meta, font=font(12), text_color=MUTED).pack(side="left")
+        ctk.CTkLabel(bottom, text=meta, font=font(SMALL_SIZE), text_color=MUTED).pack(side="left")
         if b.get("asset_id") and hasattr(self.master, "go"):
             small_button(bottom, "Item history", lambda: self.go("inventory", asset={"asset_id": b["asset_id"]}),
                          outline=True, width=110).pack(side="right")
@@ -859,6 +911,12 @@ SCREENS: dict[tuple[str, str], tuple[str, type]] = {
     ("checkout", "INSTRUCTOR"): ("Check-Out", InstructorSessionScreen),
     ("alerts", "LAB_ADMIN"): ("Stock Alerts", StockAlertsScreen),
 }
+
+# Step 11: Feedback & Petitions (tabs "feedback" and "petitions") are in member3_feedback.py.
+# Imported here at the end because member3_feedback.py uses the helpers above.
+from member3_feedback import FEEDBACK_SCREENS  # noqa: E402
+
+SCREENS.update(FEEDBACK_SCREENS)
 
 
 if __name__ == "__main__":

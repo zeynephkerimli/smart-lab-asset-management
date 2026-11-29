@@ -3893,7 +3893,7 @@ class SmartLabApp(ctk.CTk):
             self.show("student_sessions" if role == "UNDERGRAD" else "instructor_sessions", **kwargs)
         elif key in MEMBER1_TABS:
             self.show("member1", tab=key, **kwargs)
-        elif key in ("checkin", "checkout", "alerts"):          # Member 3
+        elif key in ("checkin", "checkout", "alerts", "feedback", "petitions"):          # Member 3
             self.show("member3", tab=key, **kwargs)
         else:
             self.show("tab", tab=key, **kwargs)
