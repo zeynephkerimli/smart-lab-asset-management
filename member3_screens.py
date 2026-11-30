@@ -12,6 +12,8 @@ Only uses the menu tabs that already exist in ui_screens.py (no new menu item):
     feedback   UNDERGRAD, GRAD,     FeedbackScreen         (member3_feedback.py, step 11)
                INSTRUCTOR
     petitions  LAB_ADMIN            PetitionsScreen        (member3_feedback.py, step 11)
+    reports    LAB_ADMIN            ReportsScreen          (member3_reports.py: consumption and
+                                                            breakage reports, CSV export)
 
 Same look as the team's screens (ui_screens.py / inventory_common.py tokens).
 UI only: the rules are in models_patterns.py (section 4) and lab_rules.py. Every
@@ -912,11 +914,13 @@ SCREENS: dict[tuple[str, str], tuple[str, type]] = {
     ("alerts", "LAB_ADMIN"): ("Stock Alerts", StockAlertsScreen),
 }
 
-# Step 11: Feedback & Petitions (tabs "feedback" and "petitions") are in member3_feedback.py.
-# Imported here at the end because member3_feedback.py uses the helpers above.
+# Step 11: Feedback & Petitions (tabs "feedback" and "petitions") are in member3_feedback.py,
+# Reports (tab "reports") in member3_reports.py. Imported here at the end because they use the helpers above.
 from member3_feedback import FEEDBACK_SCREENS  # noqa: E402
+from member3_reports import REPORT_SCREENS  # noqa: E402
 
 SCREENS.update(FEEDBACK_SCREENS)
+SCREENS.update(REPORT_SCREENS)                 # Lab Admin "Reports" tab (member3_reports.py)
 
 
 if __name__ == "__main__":
