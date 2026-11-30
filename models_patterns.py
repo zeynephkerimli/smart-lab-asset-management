@@ -243,8 +243,11 @@ class HomeService:
         data["badges"] = self.badges(user, known)
         return data
 
-    def _my_reservations(self, user: dict, limit: int = 4) -> tuple[list[dict], int]:
-        rows = self._call(lambda: self.db.get_user_reservations(user["user_id"]))
+    def _my_reservations(self, user: dict, limit: int = 4,
+                         rows: Optional[list[dict]] = None) -> tuple[list[dict], int]:
+        """rows: the user's reservations if the caller already loaded them."""
+        if rows is None:
+            rows = self._call(lambda: self.db.get_user_reservations(user["user_id"]))
         # newest first from the database; show the ones that still need something first
         order = {"CHECKED_IN": 0, "APPROVED": 1, "PENDING_APPROVAL": 2, "REPORTED": 3}
         rows = sorted(rows, key=lambda r: order.get(r["status"], 9))
@@ -272,9 +275,63 @@ class HomeService:
         return {"recents": recents, "recents_total": total, "grid": sessions}
 
     def _graduate(self, user: dict) -> dict:
-        # v5: no inventory cards on Home any more (Member 1 shows them in the Inventory tab)
-        recents, total = self._my_reservations(user)
-        return {"recents": recents, "recents_total": total, "grid": []}
+        # v6: lower row = devices and lab benches with today's free times (draft "Graduate Home", B)
+        rows = self._call(lambda: self.db.get_user_reservations(user["user_id"]))
+        recents, total = self._my_reservations(user, rows=rows)
+        return {"recents": recents, "recents_total": total, "grid": self._bookable_today(rows)}
+
+    DAY_START, DAY_END, LOOK_AHEAD = 8, 20, 4       # lab hours; how many hours the cards look ahead
+
+    def _bookable_today(self, my_rows: list[dict]) -> list[dict]:
+        """Devices + lab benches: free now?  free until / from which hour?  my next booking.
+        Few queries for ALL cards: 1 (assets) + 1 (whole day) + LOOK_AHEAD (one per hour) + 1 (my items)."""
+        devices = self._call(lambda: self.db.get_assets("DEVICE"))
+        now = datetime.now().astimezone()
+        tomorrow = now.hour >= self.DAY_END
+        if tomorrow:                                       # evening: show tomorrow's lab hours
+            start = (now + timedelta(days=1)).replace(hour=self.DAY_START, minute=0, second=0, microsecond=0)
+        elif now.hour < self.DAY_START:
+            start = now.replace(hour=self.DAY_START, minute=0, second=0, microsecond=0)
+        else:
+            start = now
+        day_end = start.replace(hour=self.DAY_END, minute=0, second=0, microsecond=0)
+        ids = [a["asset_id"] for a in devices if a["status"] == "ACTIVE"]
+        whole = self._call(lambda: self.db.get_available_qty_many(ids, start, day_end))
+        hours = []                                         # [(hour start, {asset_id: qty})]
+        h = start
+        while h < day_end and len(hours) < self.LOOK_AHEAD:
+            nxt = min((h + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0), day_end)
+            hours.append((h, self._call(lambda a=h, b=nxt: self.db.get_available_qty_many(ids, a, b))))
+            h = nxt
+        # my upcoming bookings: which device / bench do I already have, and when
+        mine_rows = [r for r in my_rows if r["status"] in ("PENDING_APPROVAL", "APPROVED", "CHECKED_IN")
+                     and r["end_time"] > now]
+        items = self._call(lambda: self.db.get_reservation_items_many(
+            [r["reservation_id"] for r in mine_rows]))
+        my_next: dict[int, datetime] = {}
+        for r in mine_rows:
+            for i in items.get(r["reservation_id"], []):
+                if i["asset_id"] not in my_next or r["start_time"] < my_next[i["asset_id"]]:
+                    my_next[i["asset_id"]] = r["start_time"]
+
+        out = []
+        for a in devices:
+            aid = a["asset_id"]
+            card = {**a, "bench": is_bench(a["name"]), "tomorrow": tomorrow,
+                    "my_next": my_next.get(aid), "free_now": False, "free_text": "", "until": None,
+                    "from": None, "free_all_day": False}
+            if a["status"] == "ACTIVE" and hours:
+                free = [q.get(aid, 0) >= 1 for _h, q in hours]
+                card["free_now"] = free[0]
+                card["free_all_day"] = whole.get(aid, 0) >= 1
+                if free[0] and not card["free_all_day"]:
+                    card["until"] = next((hours[k][0] for k in range(1, len(free)) if not free[k]), None)
+                if not free[0]:
+                    card["from"] = next((hours[k][0] for k in range(1, len(free)) if free[k]), None)
+            out.append(card)
+        # free ones first, benches before devices, then by name
+        out.sort(key=lambda c: (not c["free_now"], not c["bench"], c["name"]))
+        return out
 
     def _instructor(self, user: dict) -> dict:
         uid = user["user_id"]
@@ -311,12 +368,20 @@ class HomeService:
         return {"recents": pending[:4], "recents_total": len(pending), "grid": sessions}
 
     def _lab_admin(self, user: dict) -> dict:
-        # v5: no inventory cards on Home any more, only the alert cards
+        # v6: alert cards on top + this week's lab sessions below (draft "Lab Admin Home", B)
         raw = self._call(self.db.get_stock_alerts)
         ids = {al["asset_id"] for al in raw}
         by_id = {a["asset_id"]: a for a in self._call(lambda: self.db.get_assets_by_ids(ids))}
         alerts = [{**al, "asset": by_id.get(al["asset_id"], {})} for al in raw]
-        return {"recents": alerts[:6], "recents_total": len(alerts), "grid": []}
+        sessions = self._call(lambda: self.db.get_week_sessions(user["user_id"]))
+        mats = self._call(lambda: self.db.get_template_materials_many(
+            {s["template_id"] for s in sessions}))
+        for s in sessions:
+            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
+        # in progress first, then upcoming (soonest first), finished ones last
+        order = {"CHECKED_IN": 0, "APPROVED": 1, "COMPLETED": 2}
+        sessions.sort(key=lambda s: (order.get(s["status"], 9), s["start_time"]))
+        return {"recents": alerts[:6], "recents_total": len(alerts), "grid": sessions}
 
     # ---- Home buttons ----------------------------------------------------
     def join_session(self, user: dict, session_id: int, full_name: str, email: str,
@@ -649,6 +714,113 @@ class ReservationService:
 </table>
 <div class="foot">Smart Lab Asset Management &middot; printed {datetime.now():%d/%m/%Y %H:%M}</div>
 </body></html>"""
+
+
+# =====================================================================
+# 3c) USER SERVICE  (Lab Admin > Users page)
+# =====================================================================
+STAFF_ROLES = ("INSTRUCTOR", "LAB_ADMIN")     # the only accounts the Lab Admin creates
+ALL_ROLES = ("UNDERGRAD", "GRAD", "INSTRUCTOR", "LAB_ADMIN")
+SEMESTERS = ("FALL", "SPRING")
+
+
+def _valid_email(email: str) -> bool:
+    return "@" in email and "." in email.split("@")[-1] and " " not in email
+
+
+class UserService:
+    """«control» Lab Admin's Users page: list every account, add staff
+    (instructors / lab admins), edit a user, give a new temporary password.
+    Students still create their own accounts on the Sign Up page.
+    There is no delete: reservations and feedback point to the user."""
+
+    def __init__(self, base: AuthService):
+        self.base = base
+
+    @property
+    def db(self):
+        return self.base.db
+
+    def _call(self, func: Callable, *args, **kwargs):
+        return self.base._call(func, *args, **kwargs)
+
+    @staticmethod
+    def _only_admin(admin: dict) -> None:
+        if (admin or {}).get("role") != "LAB_ADMIN":
+            raise AppError("Only the Lab Admin can manage users.")
+
+    def users(self, admin: dict) -> list[dict]:
+        self._only_admin(admin)
+        return self._call(self.db.get_users)
+
+    def _check(self, full_name: str, school_no: str, email: str, role: str,
+               user_id: Optional[int] = None) -> None:
+        """Shared checks for add + edit (empty fields, e-mail, number / e-mail already taken)."""
+        if not (full_name and school_no and email):
+            raise AppError("Please fill in full name, number and e-mail.", "empty")
+        if role not in ALL_ROLES:
+            raise AppError("Please choose a role.", "empty")
+        if not _valid_email(email):
+            raise AppError("E-mail address is not valid.")
+        for u in self._call(self.db.get_users):
+            if u["user_id"] == user_id:
+                continue
+            if u["school_no"] == school_no:
+                raise AppError(f"The number {school_no} already belongs to {u['full_name']}.")
+            if (u["email"] or "").lower() == email.lower():
+                raise AppError(f"The e-mail {email} already belongs to {u['full_name']}.")
+
+    def add_staff(self, admin: dict, full_name: str, staff_no: str, email: str, role: str,
+                  department: str, phone: str = "", password: str = "") -> dict:
+        """New instructor / lab admin account. Returns the new user + its temporary password."""
+        self._only_admin(admin)
+        full_name, staff_no, email, phone = (full_name.strip(), staff_no.strip(),
+                                             email.strip(), phone.strip())
+        if role not in STAFF_ROLES:
+            raise AppError("Only instructor and lab admin accounts are created here. "
+                           "Students sign up themselves.")
+        self._check(full_name, staff_no, email, role)
+        password = password or generate_password()
+        if len(password) < MIN_PASSWORD:
+            raise AppError(f"Password must be at least {MIN_PASSWORD} characters.")
+        user = self._call(lambda: self.db.add_user(
+            full_name, staff_no, email, role, password, department=department,
+            phone=phone or None))
+        return {**user, "password": password}
+
+    def update(self, admin: dict, user: dict, full_name: str, school_no: str, email: str,
+               role: str, department: str, phone: str = "",
+               class_year: Optional[int] = None, semester: Optional[str] = None) -> dict:
+        """Save the Edit dialog. The password is not changed here (see reset_password)."""
+        self._only_admin(admin)
+        full_name, school_no, email, phone = (full_name.strip(), school_no.strip(),
+                                              email.strip(), (phone or "").strip())
+        if user["user_id"] == admin["user_id"] and role != user["role"]:
+            raise AppError("You cannot change your own role.")
+        self._check(full_name, school_no, email, role, user_id=user["user_id"])
+        if role == "UNDERGRAD":
+            if not class_year or not semester:
+                raise AppError("Please choose the class year and semester.", "empty")
+            if semester not in SEMESTERS:
+                raise AppError("Semester must be Fall or Spring.")
+        else:
+            class_year = semester = None          # only undergraduates have a class year
+        fields = {"full_name": full_name, "school_no": school_no, "email": email,
+                  "role": role, "department": department, "phone": phone or None,
+                  "class_year": class_year, "semester": semester}
+        changed = {k: v for k, v in fields.items() if v != user.get(k)}
+        if not changed:
+            return user
+        return self._call(lambda: self.db.update_user(user["user_id"], **changed))
+
+    def reset_password(self, admin: dict, user: dict, password: str = "") -> str:
+        """Give the user a new temporary password; returns it (shown once on the screen)."""
+        self._only_admin(admin)
+        password = password or generate_password()
+        if len(password) < MIN_PASSWORD:
+            raise AppError(f"Password must be at least {MIN_PASSWORD} characters.")
+        self._call(lambda: self.db.reset_password(user["user_id"], password))
+        return password
 
 
 # =====================================================================

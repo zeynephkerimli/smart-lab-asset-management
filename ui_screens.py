@@ -48,8 +48,8 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw
 
 from models_patterns import (MIN_PASSWORD, ROLE_RULES, ROOMS, AppError, AuthService, HomeService,
-                             ReservationService, fmt_qty, generate_password, is_bench, label_lower,
-                             parse_period)
+                             ReservationService, UserService, fmt_qty, generate_password, is_bench,
+                             label_lower, parse_period)
 
 
 # =====================================================================
@@ -332,6 +332,8 @@ def icon(name: str, color: str = TEXT, size: int = 20) -> ctk.CTkImage:
     elif name == "trash":
         L((10, 22), (86, 22)); L((36, 22), (36, 10), (60, 10), (60, 22))
         L((20, 22), (26, 88), (70, 88), (76, 22)); L((40, 38), (40, 72)); L((56, 38), (56, 72))
+    elif name == "pencil":
+        L((14, 82), (20, 60), (66, 14), (82, 30), (36, 76), (14, 82)); L((56, 24), (72, 40))
     elif name in ("star", "star_o"):
         pts = [(48, 8), (59, 34), (88, 37), (66, 56), (73, 85), (48, 70), (23, 85), (30, 56),
                (8, 37), (37, 34)]
@@ -1323,7 +1325,6 @@ TAB_INFO: dict[str, tuple[str, str]] = {
     "petitions": ("Petitions", "Resolving petitions comes in step 11 (Member 2)."),
     "alerts": ("Stock Alerts", "The alert panel comes with the Observer step (Member 1 + Member 3)."),
     "reports": ("Reports", "Consumption and breakage reports come later (Lab Admin screens)."),
-    "users": ("Users", "User management comes later (Lab Admin screens)."),
 }
 
 RES_STATUS = {"PENDING_APPROVAL": ("Pending approval", AMBER), "APPROVED": ("Approved", MOSS),
@@ -1337,7 +1338,7 @@ ASSET_KIND = {"GLASSWARE": ("Glassware", SKY, "erlen"), "CHEMICAL": ("Chemicals"
 
 # Card sizes on Home (design main-menu/v5). The page fits in a ~1280x680 window:
 # no card is cut off on the right and nothing runs off the bottom.
-CARD_SIZES = {"small": (200, 200),      # recents row (Undergraduate, Instructor)
+CARD_SIZES = {"small": (200, 200),      # recents row (v6: every role, all have a lower row now)
               "grid": (206, 214),       # lower grid: one row only
               "tall": (206, 280)}       # recents row when there is no grid (Graduate, Lab Admin)
 NEW_CARD_W = {"small": 216, "tall": 224}
@@ -1787,6 +1788,7 @@ class HomePage(MenuPage):
         self.grid_head.pack(fill="x", pady=(56, 12))
         ctk.CTkLabel(self.grid_head, text=cfg["grid_title"], font=font(15, bold=True), text_color=TEXT,
                      height=22).pack(side="left")
+        self.grid_tab = cfg["grid_tab"]          # None -> no "See all" link (no tab for it)
         self.grid_more = link(self.grid_head, "", lambda: self.go(cfg["grid_tab"]), size=13, underline=False)
         search = ctk.CTkFrame(self.grid_head, fg_color=WHITE, corner_radius=18, border_width=1,
                               border_color=BORDER, width=250, height=36)
@@ -1842,7 +1844,7 @@ class HomePage(MenuPage):
         return bar
 
     def _grid_count(self, shown: int, total: int) -> None:
-        if total > shown:
+        if total > shown and self.grid_tab:
             self.grid_more.configure(text=f"See all ({total}) ›")
             self.grid_more.pack(side="left", padx=(10, 0), after=self.grid_head.winfo_children()[0])
         else:
@@ -1922,11 +1924,19 @@ class HomePage(MenuPage):
                        "free": lambda s: s["can_join"],
                        "joined": lambda s: s["my_status"] is not None})
         if role == "GRAD":
-            # v5: no inventory grid on Home (Member 1's Inventory tab shows the cards)
+            # v6: short booking cards + one row of devices and lab benches (draft "Graduate Home", B)
             return dict(
-                size="tall", new="New Booking", new_tab="bookings", recents_title="My bookings",
+                size="small", new="New Booking", new_tab="bookings", recents_title="My bookings",
                 recents_tab="bookings", recents_empty="No bookings yet. Press New Booking to book a bench.",
-                recent_card=self._reservation_card)
+                recent_card=self._reservation_card,
+                grid_title="Book a device or bench", grid_tab="inventory", search_hint="Search device or bench",
+                grid_card=self._device_card, grid_empty="No devices or benches match. Try another filter.",
+                chips=[("fav", "My Favourites", None), ("free", "Free now", MOSS),
+                       ("bench", "Lab benches", SKY), ("dev", "Devices", AMBER)],
+                match={"text": lambda a: f"{a['name']} {a.get('brand') or ''} {a.get('serial_no') or ''}",
+                       "fav_key": lambda a: f"asset:{a['asset_id']}",
+                       "free": lambda a: a["free_now"],
+                       "bench": lambda a: a["bench"], "dev": lambda a: not a["bench"]})
         if role == "INSTRUCTOR":
             now = datetime.now().astimezone()
             return dict(
@@ -1944,15 +1954,25 @@ class HomePage(MenuPage):
                        "progress": lambda s: s["status"] == "CHECKED_IN",
                        "checkout": lambda s: s["status"] == "CHECKED_IN" and (
                            s["reported"] > 0 or s["end_time"] <= now)})
-        # LAB_ADMIN — v5: no inventory grid on Home (it is in the Inventory tab)
+        # LAB_ADMIN — v6: short alert cards + this week's lab sessions (draft "Lab Admin Home", B)
+        today = datetime.now().astimezone().date()
         return dict(
-            size="tall", new="Add New Asset", new_tab="assets", recents_title="Stock & breakage alerts",
+            size="small", new="Add New Asset", new_tab="assets", recents_title="Stock & breakage alerts",
             recents_tab="alerts", recents_empty="No alerts. Every stock level is fine.",
-            recent_card=self._alert_card)
+            recent_card=self._alert_card,
+            grid_title="Lab sessions this week", grid_tab=None, search_hint="Search experiment or instructor",
+            grid_card=self._week_session_card, grid_empty="No lab sessions this week.",
+            chips=[("fav", "My Favourites", None), ("today", "Today", SKY),
+                   ("progress", "In progress", PINK), ("full", "Full", CORAL)],
+            match={"text": lambda s: f"{s['experiment']} {s['instructor']} {s.get('room') or ''}",
+                   "fav_key": lambda s: f"template:{s['template_id']}",
+                   "today": lambda s: local(s["start_time"]).date() == today,
+                   "progress": lambda s: s["status"] == "CHECKED_IN",
+                   "full": lambda s: s["total_benches"] > 0 and s["free_benches"] == 0})
 
     # ---- recents cards --------------------------------------------------------
     def _reservation_card(self, parent, r: dict) -> HomeCard:
-        tall = self.user["role"] == "GRAD"
+        tall = False            # v6: short cards for every role (Graduate Home has a lower row now)
         when = fmt_when(r["start_time"], r["end_time"] if tall else None)
         sub = when + (f" · {r['bench'].replace('Lab ', '')}" if r["bench"] and not tall else "")
         card = HomeCard(parent, r["template"], sub, size="tall" if tall else "small")
@@ -2020,7 +2040,7 @@ class HomePage(MenuPage):
             big, small, pct = label, "Out of service", 1.0
             sub, why = "Cannot be reserved", f"Status: {a.get('status', '')}"
             button = ("Set active", lambda: self._set_active(a), True)
-        card = HomeCard(parent, al["name"], sub, size="tall")
+        card = HomeCard(parent, al["name"], sub, size="small")      # v6: short (lower row below)
         ctk.CTkFrame(card.thumb, fg_color=color, height=5, width=card.w - 12, corner_radius=2).place(x=6, y=3)
         card.line(a.get("serial_no", ""), 9, color=MUTED)
         card.line(why, 9, color=MUTED)
@@ -2031,9 +2051,6 @@ class HomePage(MenuPage):
         meter.pack_propagate(False)
         fill = max(4, int((card.w - 26) * min(pct, 1.0)))
         ctk.CTkFrame(meter, fg_color=color, height=7, width=fill, corner_radius=3).pack(side="left")
-        for w in (0.85, 0.6):                 # light gray lines = "more details in Asset Management"
-            ctk.CTkFrame(card.body, fg_color=FIELD, height=5, corner_radius=2,
-                         width=int((card.w - 26) * w)).pack(anchor="w", pady=(8, 0))
         card.finish((label, color), [button])
         return card
 
@@ -2082,6 +2099,83 @@ class HomePage(MenuPage):
             tag = RES_STATUS.get(s["status"], (s["status"], MUTED))
         card.materials(s.get("materials", []), 2 if buttons else 3)
         card.finish(tag, buttons)
+        return card
+
+    def _device_card(self, parent, a: dict) -> HomeCard:
+        """Graduate: a device or lab bench with its free times. Book -> New Booking with it."""
+        book = lambda: self.go("bookings", asset={**a, **self._free_slot(a)})       # noqa: E731
+        day = "tomorrow" if a["tomorrow"] else "today"
+        kind = "Lab bench" if a["bench"] else "Device"
+        card = HomeCard(parent, a["name"], f"{kind} · {day}", size="grid",
+                        star=self._star(f"asset:{a['asset_id']}"), on_click=book if a["free_now"] else None)
+        card.line(short(a["name"], card.chars), 10, bold=True)
+        brand = f" · {a['brand']}" if a.get("brand") and not a["bench"] else ""
+        card.line(short(kind + brand, card.chars + 4), 10, color=MUTED)
+        status = a.get("status", "ACTIVE")
+        if status != "ACTIVE":
+            tag, lines, bar = ASSET_STATUS.get(status, (status, MUTED)), ["Cannot be booked"], AMBER
+        elif a["free_now"]:
+            tag = ("Free tomorrow" if a["tomorrow"] else "Free now", MOSS)
+            bar = MOSS
+            if a["free_all_day"]:
+                lines = [f"Free all day{' tomorrow' if a['tomorrow'] else ''}"]
+            elif a["until"]:
+                lines = [f"Free until {local(a['until']):%H:%M}"]
+            else:
+                lines = [f"Free for the next {HomeService.LOOK_AHEAD} hours"]
+        else:
+            tag, bar = ("Booked now", CORAL), None
+            lines = [f"Free from {local(a['from']):%H:%M}" if a["from"]
+                     else f"Busy for the next {HomeService.LOOK_AHEAD} hours"]
+        if a["my_next"]:
+            lines.append(f"Next: you · {fmt_when(a['my_next'])}")
+        meter = ctk.CTkFrame(card.body, fg_color=FIELD, height=7, corner_radius=3, width=card.w - 26)
+        meter.pack(anchor="w", pady=(6, 6))
+        meter.pack_propagate(False)
+        if bar:
+            ctk.CTkFrame(meter, fg_color=bar, height=7, width=card.w - 26, corner_radius=3).pack(side="left")
+        for line in lines:
+            card.line(short(line, card.chars + 4), 10)
+        card.finish(tag, [("Book", book, False)] if a["free_now"] else None)
+        return card
+
+    @staticmethod
+    def _free_slot(a: dict) -> dict:
+        """Booking time for a device / bench card: the next free 2 hours (shorter if it is
+        only free until a booking starts). Empty dict -> the booking form's usual time."""
+        now = datetime.now().astimezone()
+        if a["tomorrow"]:
+            start = (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        else:
+            start = (now + timedelta(minutes=15 - now.minute % 15)).replace(second=0, microsecond=0)
+        end = start + timedelta(hours=2)
+        if a.get("until"):
+            end = min(end, a["until"])
+        if end - start < timedelta(minutes=30):
+            return {}
+        return {"start": start, "end": end}
+
+    def _week_session_card(self, parent, s: dict) -> HomeCard:
+        """Lab Admin: one lab session of this week. Click / Materials -> what it will use."""
+        show = lambda: SessionMaterialsDialog(self.app, s)                # noqa: E731
+        card = HomeCard(parent, s["experiment"], fmt_when(s["start_time"], s["end_time"]), size="grid",
+                        star=self._star(f"template:{s['template_id']}"), on_click=show)
+        card.line(short(s["experiment"], card.chars), 10, bold=True)
+        card.line(short(s["instructor"], card.chars + 4), 10, color=MUTED)
+        taken = s["total_benches"] - s["free_benches"]
+        card.benches(taken, s["total_benches"])
+        card.line(short(short_room(s.get("room")) or "Room not set", card.chars + 4), 10, color=MUTED)
+        if s["status"] == "CHECKED_IN":
+            tag = ("In progress", PINK)
+        elif s["status"] == "COMPLETED":
+            tag = ("Completed", MUTED)
+        elif s["total_benches"] and s["free_benches"] == 0:
+            tag = ("Full", CORAL)
+        elif local(s["start_time"]).date() == datetime.now().astimezone().date():
+            tag = ("Today", SKY)
+        else:
+            tag = ("Upcoming", SKY)
+        card.finish(tag, [("Materials", show, True)])
         return card
 
     # ---- button actions ----------------------------------------------------
@@ -2671,6 +2765,9 @@ class BookingPage(StepPage):
             end = self.wanted_template.get("end") or end
             if self.wanted_template.get("name") in self.templates:
                 self.template.set(self.wanted_template["name"])
+        if self.wanted_asset:                       # Home "Book a device or bench" card: its free time
+            start = self.wanted_asset.get("start") or start
+            end = self.wanted_asset.get("end") or end
         for col, title in enumerate(("Date", "Start", "End")):
             field_title(b, title).grid(row=2, column=col, sticky="w", padx=(16 if col else 0, 0))
         self.date = icon_entry(b, "calendar", f"{local(start):%d/%m/%Y}", "DD/MM/YYYY", self._time_changed)
@@ -2769,6 +2866,9 @@ class BookingPage(StepPage):
             self.bench_ids = {b["name"]: b["asset_id"] for b in benches}
             values = list(self.bench_ids) + [self.NO_BENCH]
             current = self.bench.get()
+            wanted = (self.wanted_asset or {}).get("name", "")
+            if is_bench(wanted) and wanted in self.bench_ids and not getattr(self, "_bench_picked", False):
+                current, self._bench_picked = wanted, True      # the bench chosen on Home, once
             self.bench.configure(values=values)
             self.bench.set(current if current in self.bench_ids else values[0])
             self._draw_table()
@@ -3633,6 +3733,526 @@ class RestockDialog(Dialog):
             self._center(440)
 
 
+class SessionMaterialsDialog(Dialog):
+    """Lab Admin Home: what a lab session of this week will use (benches + template materials)."""
+
+    def __init__(self, app, s: dict):
+        super().__init__(app, s["experiment"], width=460)
+        info = (f"{fmt_when(s['start_time'], s['end_time'])}  ·  {short_room(s.get('room')) or 'Room not set'}\n"
+                f"{s['instructor']}  ·  {s['total_benches'] - s['free_benches']} / {s['total_benches']} "
+                "benches taken")
+        text(self.body, info, 12, color=MUTED).pack(anchor="w", pady=(0, 10))
+        text(self.body, "Materials (per student, from the template)", 13, bold=True).pack(anchor="w")
+        rows = s.get("materials") or []
+        if not rows:
+            text(self.body, "This template has no materials.", 12, color=MUTED).pack(anchor="w", pady=4)
+        for name, qty in rows:
+            r = ctk.CTkFrame(self.body, fg_color="transparent", height=26)
+            r.pack(fill="x")
+            text(r, name, 12).pack(side="left")
+            text(r, qty, 12, bold=True).pack(side="right")
+            ctk.CTkFrame(self.body, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
+        green_button(self.buttons, "Close", self.destroy, width=100, height=36).pack(side="right")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Return>", lambda _e: self.destroy())
+
+
+# =====================================================================
+# 9d) USERS  (Lab Admin: every account, add staff, edit, new temporary password)
+#     Design: main-menu/users-draft. Students still sign up themselves; staff accounts
+#     (instructors, lab admins) are created here. No delete: reservations point to the user.
+# =====================================================================
+MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+ROLE_LOOK = {"UNDERGRAD": ("Undergrad", SKY), "GRAD": ("Graduate", PINK),
+             "INSTRUCTOR": ("Instructor", AMBER), "LAB_ADMIN": ("Lab Admin", CORAL)}
+ROLE_BY_LABEL = {label: role for role, (label, _c) in ROLE_LOOK.items()}
+USERS_PER_PAGE = 8
+LIGHT_MOSS = "#7DA86A"     # "+ Add staff", Prev / Next: a lighter tone of the main green
+# selected role tab: (fill, hover, text). "All" stays green; dark text on the light colours.
+ROLE_TAB_LOOK = {"all": (MOSS, MOSS_HOVER, WHITE), "UNDERGRAD": (SKY, "#4AA8DA", "#0E3A52"),
+                 "GRAD": (PINK, "#CC45AF", WHITE), "INSTRUCTOR": (AMBER, "#DDA200", "#4A3500"),
+                 "LAB_ADMIN": (CORAL, "#D03A3F", WHITE)}
+
+
+def class_text(u: dict) -> str:
+    """'3rd year · Fall' for undergraduates, '—' for everyone else."""
+    if u.get("role") != "UNDERGRAD" or not u.get("class_year"):
+        return "—"
+    term = term_label(u.get("semester"))
+    return f"{ordinal(u['class_year'])} year" + (f" · {term}" if term else "")
+
+
+def role_pill(parent, label: str, color: str) -> ctk.CTkFrame:
+    """Filled role tag (draft setting "Rol etiketi: Dolu"): light colour background + dot."""
+    chip = ctk.CTkFrame(parent, fg_color=tint(color, 0.18, WHITE), corner_radius=11)
+    ctk.CTkLabel(chip, text=f" {label}", image=icon("dot", color, 10), compound="left",
+                 font=font(11, bold=True), text_color="#222222", height=20).pack(padx=(6, 9), pady=1)
+    return chip
+
+
+def pager_button(parent, label: str, command: Callable, width: int = 70) -> ctk.CTkButton:
+    """Prev / Next: same green as the selected role tab (draft setting "Sekme rengi: Yeşil")."""
+    return ctk.CTkButton(parent, text=label, command=command, width=width, height=30, corner_radius=15,
+                         fg_color=LIGHT_MOSS, hover_color=MOSS, text_color=WHITE,
+                         text_color_disabled="#E3EEDC", font=font(12, bold=True))
+
+
+class UsersPage(StepPage):
+    tab = "users"
+    window_title = "Users"
+    # (title, width in px, how many characters fit)
+    COLUMNS = [("", 74, 0), ("Name", 0, 24), ("Role", 112, 0), ("Student / staff no", 0, 14),
+               ("E-mail", 0, 26), ("Department", 0, 20), ("Class", 0, 16), ("Phone", 0, 16)]
+    # small window (e.g. 1100 px wide): shorter texts so no column is cut off
+    NARROW = {1: 20, 3: 10, 4: 19, 5: 11, 6: 10, 7: 11}
+    NARROW_TITLES = {3: "Number"}
+
+    def build(self, **_):
+        self.header("Users")
+        self.users: list[dict] = []
+        self.role_filter, self.page_no = "all", 0
+        box = panel(self)
+        box.configure(corner_radius=24)                    # draft setting "Köşe: 24 px"
+        box.pack(fill="both", expand=True, pady=(10, 0))
+        inner = ctk.CTkFrame(box, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=22, pady=20)
+
+        # ---- head: "12 users" + saved note + role tabs + Add staff ----------------
+        head = ctk.CTkFrame(inner, fg_color="transparent")
+        head.pack(fill="x")
+        self.count_lbl = text(head, "Loading users…", 16, bold=True, height=26)
+        self.count_lbl.pack(side="left")
+        self.saved_lbl = ctk.CTkLabel(head, text="", font=font(12, bold=True), text_color=MOSS,
+                                      image=None, compound="left")
+        self.saved_lbl.pack(side="left", padx=12)
+        add = green_button(head, "+ Add staff", self._add, width=120, height=34)
+        add.configure(fg_color=LIGHT_MOSS, hover_color=MOSS)      # lighter green than the other buttons
+        add.pack(side="right")
+        self.tabs_box = ctk.CTkFrame(inner, fg_color="transparent")
+        self.tabs_box.pack(fill="x", pady=(12, 0))
+        self.tab_buttons: dict[str, ctk.CTkButton] = {}
+        seg = ctk.CTkFrame(self.tabs_box, fg_color=FIELD, corner_radius=18, height=38)
+        seg.pack(side="left")
+        for key in ("all", *ROLE_LOOK):
+            b = ctk.CTkButton(seg, text="", height=30, corner_radius=15, width=60, font=font(12, bold=True),
+                              command=lambda k=key: self._pick_role(k))
+            # 8 px at both ends keeps the pills inside the rounded corners (no square corner)
+            b.pack(side="left", padx=(8 if key == "all" else 2, 8 if key == "LAB_ADMIN" else 2), pady=4)
+            self.tab_buttons[key] = b
+
+        # ---- filters: name / number / e-mail ---------------------------------------
+        filters = ctk.CTkFrame(inner, fg_color="transparent")
+        filters.pack(fill="x", pady=(12, 4))
+        self.filters = []
+        for hint in ("Filter by name", "Filter by number", "Filter by e-mail"):
+            e = ctk.CTkEntry(filters, placeholder_text=hint, height=32, corner_radius=16, border_width=1,
+                             border_color=BORDER, fg_color=WHITE, text_color=TEXT, font=font(12),
+                             placeholder_text_color="#8A8A8A", width=200)
+            e.pack(side="left", padx=(0, 8))
+            e.bind("<KeyRelease>", lambda _e: self._filter_changed())
+            self.filters.append(e)
+
+        # ---- table ------------------------------------------------------------------
+        self.table = ctk.CTkFrame(inner, fg_color="transparent")
+        self.table.pack(fill="x", pady=(6, 0))
+        self.narrow = False
+        self.table.bind("<Configure>", lambda e: self._fit(e.width), add="+")
+        for col, (_t, width, _n) in enumerate(self.COLUMNS):
+            self.table.grid_columnconfigure(col, minsize=width, weight=0 if width else 1)
+
+        # ---- pager ----------------------------------------------------------------------
+        pager = ctk.CTkFrame(inner, fg_color="transparent")
+        pager.pack(fill="x", pady=(10, 0))
+        self.showing = text(pager, "", 12, color=MUTED)
+        self.showing.pack(side="left")
+        self.next_btn = pager_button(pager, "Next ›", lambda: self._turn(1))
+        self.next_btn.pack(side="right")
+        self.page_lbl = text(pager, "", 12, bold=True)
+        self.page_lbl.pack(side="right", padx=10)
+        self.prev_btn = pager_button(pager, "‹ Prev", lambda: self._turn(-1))
+        self.prev_btn.pack(side="right")
+
+        note = ctk.CTkFrame(inner, fg_color=LGREEN, corner_radius=10)
+        note.pack(fill="x", pady=(16, 0))
+        ctk.CTkLabel(note, text="  Students create their own accounts on the sign-up page. "
+                                "Staff accounts (instructors, lab admins) are created here.",
+                     image=icon("users", DGREEN, 16), compound="left", font=font(12), text_color=DGREEN,
+                     anchor="w", justify="left", wraplength=760).pack(fill="x", padx=14, pady=9)
+        self._paint_tabs()
+        self._load()
+
+    # ---- data -------------------------------------------------------------------------
+    def _load(self) -> None:
+        self.cached_task(("users",), lambda: self.app.users.users(self.user), self._loaded)
+
+    def _loaded(self, users: list[dict]) -> None:
+        if not self.winfo_exists():
+            return
+        self.users = users
+        self._paint_tabs()
+        self._draw_table()
+
+    def _reload(self, saved: str) -> None:
+        """After a save: load the list again and show a short green note."""
+        self.saved_lbl.configure(text=f" {saved}", image=icon("check", MOSS, 15))
+        self.after(6000, lambda: self.winfo_exists() and self.saved_lbl.configure(text="", image=None))
+        self._load()
+
+    def _matches(self) -> list[dict]:
+        name, no, mail = (f.get().strip().lower() for f in self.filters)
+        out = []
+        for u in self.users:
+            if self.role_filter != "all" and u["role"] != self.role_filter:
+                continue
+            if name and name not in u["full_name"].lower():
+                continue
+            if no and no not in (u["school_no"] or "").lower():
+                continue
+            if mail and mail not in (u["email"] or "").lower():
+                continue
+            out.append(u)
+        return out
+
+    # ---- tabs / filters / pages ----------------------------------------------------
+    def _paint_tabs(self) -> None:
+        counts = {k: sum(1 for u in self.users if u["role"] == k) for k in ROLE_LOOK}
+        for key, b in self.tab_buttons.items():
+            label = "All" if key == "all" else ROLE_LOOK[key][0]
+            n = len(self.users) if key == "all" else counts[key]
+            on = key == self.role_filter
+            fill, hover, ink = ROLE_TAB_LOOK[key]           # selected tab = the role's own colour
+            b.configure(text=f"{label} · {n}", fg_color=fill if on else "transparent",
+                        hover_color=hover if on else FIELD_HOVER, text_color=ink if on else TEXT)
+
+    def _pick_role(self, key: str) -> None:
+        self.role_filter, self.page_no = key, 0
+        self._paint_tabs()
+        self._draw_table()
+
+    def _filter_changed(self) -> None:
+        self.page_no = 0
+        self._draw_table()
+
+    def _turn(self, step: int) -> None:
+        self.page_no += step
+        self._draw_table()
+
+    # ---- the table -----------------------------------------------------------------
+    def _fit(self, width: int) -> None:
+        narrow = width / self.table._get_widget_scaling() < 1150
+        if narrow != self.narrow:
+            self.narrow = narrow
+            self._draw_table()
+
+    def _chars(self, col: int) -> int:
+        return self.NARROW.get(col, self.COLUMNS[col][2]) if self.narrow else self.COLUMNS[col][2]
+
+    def _draw_table(self) -> None:
+        for w in self.table.winfo_children():
+            w.destroy()
+        rows = self._matches()
+        pages = max(1, -(-len(rows) // USERS_PER_PAGE))
+        self.page_no = max(0, min(self.page_no, pages - 1))
+        first = self.page_no * USERS_PER_PAGE
+        shown = rows[first:first + USERS_PER_PAGE]
+        self.count_lbl.configure(text=f"{len(self.users)} user{'s' if len(self.users) != 1 else ''}")
+
+        for col, (title, _w, _n) in enumerate(self.COLUMNS):
+            title = self.NARROW_TITLES.get(col, title) if self.narrow else title
+            text(self.table, title, 14, bold=True, color=TEXT, height=28).grid(
+                row=0, column=col, sticky="w", padx=(0, 10))
+        ctk.CTkFrame(self.table, fg_color=BORDER, height=1, corner_radius=0).grid(
+            row=1, column=0, columnspan=len(self.COLUMNS), sticky="ew")
+        if not shown:
+            text(self.table, "No users match. Try another filter." if self.users else "Loading users…",
+                 13, color=MUTED, height=40).grid(row=2, column=0, columnspan=len(self.COLUMNS), sticky="w")
+        me = self.user["user_id"]
+        for i, u in enumerate(shown):
+            r = 2 + i * 2
+            acts = ctk.CTkFrame(self.table, fg_color="transparent")
+            acts.grid(row=r, column=0, sticky="w", pady=10)    # draft setting "Satır yüksekliği: 10 px"
+            for name, tip, command in (("pencil", "Edit", lambda u=u: self._edit(u)),
+                                       ("key", "Reset password", lambda u=u: self._reset(u))):
+                ctk.CTkButton(acts, text="", image=icon(name, TEXT, 15), width=30, height=30, corner_radius=15,
+                              fg_color=WHITE, hover_color=FIELD, border_width=1, border_color=BORDER,
+                              command=command).pack(side="left", padx=(0, 6))
+            you = u["user_id"] == me
+            name = short(u["full_name"], self._chars(1) - (6 if you else 0)) + ("  (you)" if you else "")
+            text(self.table, name, 13, bold=True).grid(row=r, column=1, sticky="w", padx=(0, 10))
+            label, color = ROLE_LOOK.get(u["role"], (u["role"], MUTED))
+            role_pill(self.table, label, color).grid(row=r, column=2, sticky="w", padx=(0, 10))
+            ctk.CTkLabel(self.table, text=u["school_no"] or "", font=font(12, family=MONO), text_color=TEXT,
+                         anchor="w").grid(row=r, column=3, sticky="w", padx=(0, 10))
+            for col, value in ((4, u["email"]), (5, u["department"]), (6, class_text(u)), (7, u.get("phone"))):
+                text(self.table, short(value or "—", self._chars(col)), 12).grid(
+                    row=r, column=col, sticky="w", padx=(0, 10))
+            ctk.CTkFrame(self.table, fg_color=FIELD, height=1, corner_radius=0).grid(
+                row=r + 1, column=0, columnspan=len(self.COLUMNS), sticky="ew")
+
+        if rows:
+            self.showing.configure(text=f"Showing {first + 1}–{first + len(shown)} of {len(rows)} users")
+        else:
+            self.showing.configure(text="Showing 0 users")
+        self.page_lbl.configure(text=f"Page {self.page_no + 1} / {pages}")
+        self.prev_btn.configure(state="normal" if self.page_no > 0 else "disabled")
+        self.next_btn.configure(state="normal" if self.page_no < pages - 1 else "disabled")
+
+    # ---- dialogs -------------------------------------------------------------------------
+    def _add(self) -> None:
+        UserDialog(self.app, self.user, None, on_done=lambda u: self._reload(f"{u['full_name']} was added."))
+
+    def _edit(self, u: dict) -> None:
+        def done(new: dict) -> None:
+            if new["user_id"] == self.user["user_id"]:       # the admin edited their own account
+                self.app.current_user.update(new)
+            self._reload(f"{new['full_name']} was saved.")
+        UserDialog(self.app, self.user, u, on_done=done)
+
+    def _reset(self, u: dict) -> None:
+        ResetPasswordDialog(self.app, self.user, u,
+                            on_done=lambda: self._reload(f"New password set for {u['full_name']}."))
+
+
+def dialog_field(parent, title: str, hint: str = "") -> ctk.CTkFrame:
+    """Bold field title (+ small gray hint below the input)."""
+    box = ctk.CTkFrame(parent, fg_color="transparent")
+    box.pack(fill="x", pady=(0, 10))
+    text(box, title, 13, bold=True, height=22).pack(anchor="w")
+    if hint:
+        box.hint = text(box, hint, 11, color=MUTED, height=16)
+    return box
+
+
+def password_card(parent, title: str, email: str, password: str) -> None:
+    """'Account created' card: e-mail + the temporary password (shown only once) + Copy."""
+    card = ctk.CTkFrame(parent, fg_color=LGREEN, corner_radius=12)
+    card.pack(fill="x", pady=(4, 0))
+    ctk.CTkLabel(card, text=f" {title}", image=icon("check", MOSS, 18), compound="left",
+                 font=font(14, bold=True), text_color=DGREEN).pack(anchor="w", padx=16, pady=(12, 4))
+    text(card, f"E-mail: {email}", 12, color=DGREEN).pack(anchor="w", padx=16)
+    pill = ctk.CTkFrame(card, fg_color=WHITE, corner_radius=17, height=38)
+    pill.pack(fill="x", padx=16, pady=(8, 6))
+    pill.pack_propagate(False)
+    ctk.CTkLabel(pill, text=password, font=font(15, bold=True, family=MONO), text_color=TEXT).pack(
+        side="left", padx=16)
+    copy = link(pill, "Copy", lambda: None, size=13)
+    copy.pack(side="right", padx=16)
+
+    def do_copy(_e=None):
+        pill.clipboard_clear()
+        pill.clipboard_append(password)
+        copy.configure(text="Copied!")
+    copy.bind("<Button-1>", do_copy)
+    text(card, "Give the password in person. It is not shown again.", 12, color=DGREEN).pack(
+        anchor="w", padx=16, pady=(0, 12))
+
+
+class UserDialog(Dialog):
+    """user=None -> 'Add staff' (Instructor / Lab Admin + temporary password).
+    user=dict -> 'Edit user' (all 4 roles, class year + semester only for Undergrad)."""
+
+    def __init__(self, app, admin: dict, user: Optional[dict], on_done: Callable):
+        self.WIDTH = 680 if user is None else 720
+        super().__init__(app, "Add staff" if user is None else "Edit user", width=self.WIDTH)
+        self.admin, self.user, self.on_done = admin, user, on_done
+        self.adding = user is None
+        u = user or {}
+        cols = ctk.CTkFrame(self.body, fg_color="transparent")
+        cols.pack(fill="x")
+        cols.grid_columnconfigure((0, 1), weight=1, uniform="half")       # two equal columns
+        left = ctk.CTkFrame(cols, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+        right = ctk.CTkFrame(cols, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew")
+
+        self.name = self._entry(left, "Full name *", u.get("full_name"), "e.g. Dr. Elif Kaya")
+        no_title = "Staff ID *" if self.adding else "Student / staff no *"
+        self.no = self._entry(left, no_title, u.get("school_no"), "e.g. IN0004")
+        self.email = self._entry(left, "E-mail *", u.get("email"), "name@example.edu",
+                                 hint="Staff sign in with this e-mail." if self.adding else "")
+        self.phone = self._entry(left, "Phone", u.get("phone"), "optional")
+
+        is_me = not self.adding and u["user_id"] == admin["user_id"]
+        roles = ["Instructor", "Lab Admin"] if self.adding else [ROLE_LOOK[r][0] for r in ROLE_LOOK]
+        # Edit: the 4 role pills get the whole width (top row); Add: 2 pills in the right column
+        role_parent = right
+        if not self.adding:
+            role_parent = ctk.CTkFrame(self.body, fg_color="transparent")
+            role_parent.pack(fill="x", before=cols)
+        box = dialog_field(role_parent, "Role *", "You cannot change your own role." if is_me else "")
+        self.role = Segment(box, roles, command=lambda _v: self._role_changed())
+        self.role.pack(fill="x")
+        if u.get("role"):
+            self.role.set(ROLE_LOOK[u["role"]][0])
+        if is_me:
+            for b in self.role.buttons.values():
+                b.configure(state="disabled")
+            box.hint.pack(anchor="w", pady=(2, 0))
+
+        box = dialog_field(right, "Department")
+        self.department = pill_menu(box, DEPARTMENTS)
+        self.department.pack(fill="x")
+        self.department.set(u.get("department") or DEPARTMENTS[0])
+
+        if self.adding:
+            box = dialog_field(right, "Temporary password", "Shown once after the account is created.")
+            row = ctk.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x")
+            self.password = PillEntry(row)
+            self.password.entry.configure(font=font(14, family=MONO))
+            self.password.pack(side="left", fill="x", expand=True)
+            outline_button(row, "New", lambda: self.password.set(generate_password()), width=64,
+                           height=40).pack(side="left", padx=(8, 0))
+            self.password.set(generate_password())
+            box.hint.pack(anchor="w", pady=(2, 0))
+        else:
+            box = dialog_field(right, "Class year", "Only for undergraduate students.")
+            self.class_year = pill_menu(box, CLASS_YEARS)
+            self.class_year.pack(fill="x")
+            box.hint.pack(anchor="w", pady=(2, 0))
+            box = dialog_field(right, "Semester")
+            self.semester = Segment(box, TERMS)
+            self.semester.pack(fill="x")
+            if u.get("class_year"):
+                self.class_year.set(CLASS_YEARS[u["class_year"] - 1])
+            if u.get("semester"):
+                self.semester.set(term_label(u["semester"]))
+            self._role_changed()
+            text(self.body, "The password is not changed here. Use the key button in the list "
+                            "to give a new temporary password.", 12, color=MUTED, wraplength=660).pack(
+                anchor="w", pady=(4, 0))
+
+        self.ok = self.add_buttons("Create account" if self.adding else "Save changes", self.submit)
+        self.bind("<Return>", lambda _e: self.submit())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(200, lambda: self.winfo_exists() and self.name.entry.focus_set())
+
+    def _entry(self, parent, title: str, value, placeholder: str, hint: str = "") -> PillEntry:
+        box = dialog_field(parent, title, hint)
+        e = PillEntry(box, placeholder)
+        e.pack(fill="x")
+        e.set(value or "")
+        if hint:
+            box.hint.pack(anchor="w", pady=(2, 0))
+        return e
+
+    def _role_changed(self) -> None:
+        if self.adding:
+            return
+        on = self.role.get() == "Undergrad"
+        self.class_year.configure(state="normal" if on else "disabled")
+        for b in self.semester.buttons.values():
+            b.configure(state="normal" if on else "disabled")
+        self.semester.set(self.semester.get())        # repaint
+        if not on:
+            for b in self.semester.buttons.values():
+                b.configure(fg_color="transparent", text_color="#9A9A9A")
+
+    def submit(self) -> None:
+        if str(self.ok.cget("state")) == "disabled":
+            return
+        role = ROLE_BY_LABEL[self.role.get()]
+        values = dict(full_name=self.name.get(), email=self.email.get(), role=role,
+                      department=self.department.get(), phone=self.phone.get())
+        users = self.app.users
+        if self.adding:
+            password = self.password.get().strip()
+            work = lambda: users.add_staff(self.admin, staff_no=self.no.get(),       # noqa: E731
+                                           password=password, **values)
+        else:
+            undergrad = role == "UNDERGRAD"
+            year = CLASS_YEARS.index(self.class_year.get()) + 1 \
+                if undergrad and self.class_year.get() in CLASS_YEARS else None
+            semester = self.semester.get().upper() if undergrad else None
+            work = lambda: users.update(self.admin, self.user, school_no=self.no.get(),  # noqa: E731
+                                        class_year=year, semester=semester, **values)
+        self.ok.configure(state="disabled")
+        self.app.run_task(work, self._ok, self._fail)
+
+    def _fail(self, exc: Exception) -> None:
+        if self.winfo_exists():
+            self.ok.configure(state="normal")
+            self.msg.show(str(exc), "error")
+            self._center(self.WIDTH)
+
+    def _ok(self, user: dict) -> None:
+        if not self.winfo_exists():
+            self.on_done(user)
+            return
+        if not self.adding:
+            self.destroy()
+            self.on_done(user)
+            return
+        # show the new account's password once, then "Done" closes the window
+        for w in (*self.body.winfo_children(), *self.buttons.winfo_children()):
+            w.destroy()
+        self.title("Account created")
+        password_card(self.body, f"Account created for {user['full_name']}", user["email"], user["password"])
+        green_button(self.buttons, "Done", self._close_done, width=110, height=36).pack(side="right")
+        self.bind("<Return>", lambda _e: self._close_done())
+        self.bind("<Escape>", lambda _e: self._close_done())
+        self._center(self.WIDTH)
+        self._created = user
+
+    def _close_done(self) -> None:
+        self.destroy()
+        self.on_done(self._created)
+
+
+class ResetPasswordDialog(Dialog):
+    """Lab Admin gives a user a new temporary password (the old one is not needed)."""
+
+    def __init__(self, app, admin: dict, user: dict, on_done: Callable):
+        super().__init__(app, "Reset password", width=480)
+        self.admin, self.user, self.on_done = admin, user, on_done
+        text(self.body, user["full_name"], 14, bold=True).pack(anchor="w")
+        text(self.body, f"{user['email']}  ·  {user['school_no']}", 12, color=MUTED).pack(anchor="w", pady=(0, 10))
+        box = dialog_field(self.body, "New temporary password",
+                           "The old password stops working. Give the new one in person.")
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x")
+        self.password = PillEntry(row)
+        self.password.entry.configure(font=font(14, family=MONO))
+        self.password.pack(side="left", fill="x", expand=True)
+        outline_button(row, "New", lambda: self.password.set(generate_password()), width=64,
+                       height=40).pack(side="left", padx=(8, 0))
+        self.password.set(generate_password())
+        box.hint.pack(anchor="w", pady=(2, 0))
+        self.ok = self.add_buttons("Set new password", self.submit)
+        self.ok.configure(width=150)
+        self.bind("<Return>", lambda _e: self.submit())
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def submit(self) -> None:
+        if str(self.ok.cget("state")) == "disabled":
+            return
+        password = self.password.get().strip()
+        self.ok.configure(state="disabled")
+        self.app.run_task(lambda: self.app.users.reset_password(self.admin, self.user, password),
+                          self._ok, self._fail)
+
+    def _fail(self, exc: Exception) -> None:
+        if self.winfo_exists():
+            self.ok.configure(state="normal")
+            self.msg.show(str(exc), "error")
+            self._center(480)
+
+    def _ok(self, password: str) -> None:
+        if not self.winfo_exists():
+            self.on_done()
+            return
+        for w in (*self.body.winfo_children(), *self.buttons.winfo_children()):
+            w.destroy()
+        password_card(self.body, "New password set", self.user["email"], password)
+        green_button(self.buttons, "Done", self._close_done, width=110, height=36).pack(side="right")
+        self.bind("<Return>", lambda _e: self._close_done())
+        self._center(480)
+
+    def _close_done(self) -> None:
+        self.destroy()
+        self.on_done()
+
+
 # =====================================================================
 # 9e) LEFT MENU AFTER SIGN-IN  (role tabs with badges, avatar, sign out)
 # =====================================================================
@@ -3720,7 +4340,7 @@ class SmartLabApp(ctk.CTk):
              "reset": ResetPage, "help": HelpPage,
              "home": HomePage, "inbox": InboxPage, "tab": ComingSoonPage, "member1": Member1Page, "member3": Member3Page,
              "student_sessions": StudentSessionsPage, "instructor_sessions": InstructorSessionsPage,
-             "bookings": BookingPage, "approvals": ApprovalsPage}
+             "bookings": BookingPage, "approvals": ApprovalsPage, "users": UsersPage}
 
     def __init__(self, auth: Optional[AuthService] = None):
         ctk.set_appearance_mode("light")
@@ -3728,6 +4348,7 @@ class SmartLabApp(ctk.CTk):
         self.auth = auth or AuthService()                  # business layer (models_patterns.py)
         self.home_service = HomeService(self.auth)
         self.reservations = ReservationService(self.auth)       # step 7 forms
+        self.users = UserService(self.auth)                     # Lab Admin > Users
         self.page_cache: dict = {}            # last data of Lab Sessions / Approvals / Inbox (speed)
         self._busy = 0                        # database tasks running right now
         self._forget_cache_after_writes()
@@ -3757,7 +4378,8 @@ class SmartLabApp(ctk.CTk):
         old: forget it, so the next visit loads fresh data instead of showing the old one first."""
         writes = {self.home_service: ("join_session", "approve", "reject", "open_session",
                                       "restock", "set_active", "mark_all_read"),
-                  self.reservations: ("create_booking", "create_session", "approve_many")}
+                  self.reservations: ("create_booking", "create_session", "approve_many"),
+                  self.users: ("add_staff", "update", "reset_password")}
         for service, names in writes.items():
             for name in names:
                 func = getattr(service, name, None)
@@ -3889,6 +4511,8 @@ class SmartLabApp(ctk.CTk):
         role = self.current_user["role"] if self.current_user else ""
         if key in ("home", "inbox", "bookings", "approvals"):
             self.show(key, **kwargs)
+        elif key == "users" and role == "LAB_ADMIN":
+            self.show("users", **kwargs)
         elif key == "sessions" and role in ("UNDERGRAD", "INSTRUCTOR"):
             self.show("student_sessions" if role == "UNDERGRAD" else "instructor_sessions", **kwargs)
         elif key in MEMBER1_TABS:
