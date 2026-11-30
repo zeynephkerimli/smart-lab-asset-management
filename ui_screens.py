@@ -2141,17 +2141,18 @@ class HomePage(MenuPage):
 
     @staticmethod
     def _free_slot(a: dict) -> dict:
-        """Booking time for a device / bench card: the next free 2 hours (shorter if it is
+        """Booking time for a device / bench card: the next free 2 whole hours (shorter if it is
         only free until a booking starts). Empty dict -> the booking form's usual time."""
         now = datetime.now().astimezone()
         if a["tomorrow"]:
             start = (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
         else:
-            start = (now + timedelta(minutes=15 - now.minute % 15)).replace(second=0, microsecond=0)
+            # devices and benches are booked by the hour: the next full hour
+            start = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
         end = start + timedelta(hours=2)
         if a.get("until"):
             end = min(end, a["until"])
-        if end - start < timedelta(minutes=30):
+        if end - start < timedelta(hours=1):
             return {}
         return {"start": start, "end": end}
 
@@ -2319,14 +2320,125 @@ def icon_entry(parent, icon_name: str, value: str = "", placeholder: str = "",
                on_change: Optional[Callable] = None) -> PillEntry:
     """Gray pill input with a small icon on the left (date / time fields)."""
     entry = PillEntry(parent, placeholder)
-    ctk.CTkLabel(entry, text="", image=icon(icon_name, MUTED, 15), width=18).pack(
-        side="left", padx=(14, 0), before=entry.entry)
+    sym = ctk.CTkLabel(entry, text="", image=icon(icon_name, MUTED, 15), width=18)
+    sym.pack(side="left", padx=(14, 0), before=entry.entry)
+    if icon_name == "calendar":          # click the small calendar -> month picker (typing still works)
+        sym.configure(cursor="hand2")
+        sym.bind("<Button-1>", lambda _e: open_calendar(entry, on_change), add="+")
     entry.entry.pack_configure(padx=(6, 14))
     entry.set(value)
     if on_change:
         entry.entry.bind("<FocusOut>", lambda _e: on_change(), add="+")
         entry.entry.bind("<Return>", lambda _e: on_change(), add="+")
+        # also check again while typing (0.5 s after the last key): clicking a button does not
+        # take the focus away on Windows, so without this the screen could check an old time
+        job = {"id": None}
+
+        def typed(_e=None) -> None:
+            if job["id"]:
+                entry.after_cancel(job["id"])
+            job["id"] = entry.after(500, lambda: entry.winfo_exists() and on_change())
+        entry.entry.bind("<KeyRelease>", typed, add="+")
     return entry
+
+
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
+          "September", "October", "November", "December"]
+
+
+def open_calendar(entry: "PillEntry", on_change: Optional[Callable] = None) -> None:
+    """Month picker under a date field (same white rounded look as the dropdown lists).
+    Today has a green ring, the chosen day is green; days before today cannot be picked.
+    Picking a day writes DD/MM/YYYY into the field. Typing the date still works."""
+    global _open_popup
+    if _open_popup is not None and _open_popup.winfo_exists() and getattr(_open_popup, "owner", None) is entry:
+        _close_popup()                   # clicking the calendar again closes it
+        return
+    _close_popup()
+    top = entry.winfo_toplevel()
+    if not getattr(top, "_pill_binds", False):
+        top.bind("<Button-1>", _click_outside, add="+")
+        top.bind("<Escape>", _close_popup, add="+")
+        top.bind("<MouseWheel>", _click_outside, add="+")
+        top.bind("<Configure>", lambda e: e.widget is top and _close_popup(), add="+")
+        top._pill_binds = True
+    today = datetime.now().astimezone().date()
+    chosen = None
+    for fmt in ("%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            chosen = datetime.strptime(entry.get().strip(), fmt).date()
+            break
+        except ValueError:
+            pass
+    shown = {"y": (chosen or today).year, "m": (chosen or today).month}
+
+    k = entry._get_widget_scaling()
+    width = 300
+    pop = ctk.CTkFrame(top, fg_color=WHITE, bg_color=WHITE, corner_radius=18, border_width=1,
+                       border_color=BORDER, width=width)
+    pop.owner = entry
+    head = ctk.CTkFrame(pop, fg_color="transparent")
+    head.pack(fill="x", padx=12, pady=(10, 4))
+    grid = ctk.CTkFrame(pop, fg_color="transparent")
+    grid.pack(padx=12, pady=(0, 12))
+
+    def pick(d) -> None:
+        entry.set(f"{d:%d/%m/%Y}")
+        _close_popup()
+        if on_change:
+            on_change()
+
+    def turn(step: int) -> None:
+        m = shown["m"] - 1 + step
+        shown["y"], shown["m"] = shown["y"] + m // 12, m % 12 + 1
+        draw()
+
+    title = text(head, "", 14, bold=True)
+
+    def arrow(label: str, step: int) -> ctk.CTkButton:
+        return ctk.CTkButton(head, text=label, width=30, height=30, corner_radius=15, fg_color=WHITE,
+                             hover_color=FIELD, text_color=TEXT, font=font(15, bold=True),
+                             command=lambda: turn(step))
+    arrow("‹", -1).pack(side="left")
+    arrow("›", 1).pack(side="right")
+    title.pack(side="left", expand=True)
+
+    def draw() -> None:
+        for w in grid.winfo_children():
+            w.destroy()
+        y, m = shown["y"], shown["m"]
+        title.configure(text=f"{MONTHS[m - 1]} {y}")
+        for c, name in enumerate(("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")):
+            ctk.CTkLabel(grid, text=name, font=font(11, bold=True), text_color=MUTED, width=36,
+                         height=22).grid(row=0, column=c, padx=1)
+        first = datetime(y, m, 1).date()
+        start = first - timedelta(days=first.weekday())          # Monday before the 1st
+        for i in range(42):
+            d = start + timedelta(days=i)
+            r, c = 1 + i // 7, i % 7
+            if d.month != m:
+                ctk.CTkLabel(grid, text="", width=36, height=32).grid(row=r, column=c, padx=1, pady=1)
+                continue
+            past, sel, now = d < today, d == chosen, d == today
+            b = ctk.CTkButton(grid, text=str(d.day), width=36, height=32, corner_radius=16,
+                              fg_color=MOSS if sel else WHITE, hover_color=MOSS_HOVER if sel else LGREEN,
+                              text_color=WHITE if sel else TEXT, text_color_disabled="#B8B8B8",
+                              border_width=2 if now and not sel else 0, border_color=MOSS,
+                              font=font(12, bold=sel or now), command=lambda d=d: pick(d),
+                              state="disabled" if past else "normal")
+            b.grid(row=r, column=c, padx=1, pady=1)
+    draw()
+
+    # under the field, left edges in line; above it if there is no room below
+    pop.update_idletasks()
+    h = pop.winfo_reqheight()
+    x = entry.winfo_rootx() - top.winfo_rootx()
+    below = entry.winfo_rooty() - top.winfo_rooty() + entry.winfo_height() + 6 * k
+    above = entry.winfo_rooty() - top.winfo_rooty() - h - 6 * k
+    y = below if below + h <= top.winfo_height() - 8 * k else above
+    pop.place(x=x / k, y=max(8 * k, y) / k)
+    pop.lift()
+    _open_popup = pop
 
 
 def short_person(full_name: str) -> str:
@@ -2862,7 +2974,10 @@ class BookingPage(StepPage):
         logic = self.app.reservations
 
         def done(result) -> None:
+            if self._period() != period:            # the time was changed again meanwhile
+                return
             benches, self.avail = result
+            self.checked_period = period
             self.bench_ids = {b["name"]: b["asset_id"] for b in benches}
             values = list(self.bench_ids) + [self.NO_BENCH]
             current = self.bench.get()
@@ -2872,8 +2987,46 @@ class BookingPage(StepPage):
             self.bench.configure(values=values)
             self.bench.set(current if current in self.bench_ids else values[0])
             self._draw_table()
+            self._load_device_plan(start)
         self.app.run_task(lambda: (logic.free_benches(start, end), logic.availability(ids, start, end)),
                           done, self.failed, owner=self)
+
+    def _load_device_plan(self, start) -> None:
+        """Real free times of the devices in the list on that day (not only the typed time)."""
+        devices = sorted(r["asset_id"] for r in self.rows if r["category"] == "DEVICE")
+        key = (local(start).date(), tuple(devices))
+        if not devices or key == getattr(self, "plan_key", None):
+            return
+        self.plan_key = key
+
+        def done(plan) -> None:
+            if getattr(self, "plan_key", None) == key:
+                self.plan = plan
+                self._check()
+        self.app.run_task(lambda: self.app.reservations.device_free_times(devices, start), done,
+                          lambda _e: None, owner=self)
+
+    def _units(self, asset_id: int) -> float:
+        """How many of this device the lab has (e.g. 3 analytical balances)."""
+        a = next((a for a in getattr(self, "assets", []) if a["asset_id"] == asset_id), None)
+        try:
+            return float(a["current_stock"]) if a else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+
+    def _free_text(self, asset_id: int, period) -> tuple[str, str]:
+        """('free 08:00–20:00', 'free 08:00–18:00, 22:00–24:00') from the day plan:
+        (the free time around the typed time, all free times of the day)."""
+        spans = getattr(self, "plan", {}).get(asset_id)
+        key = getattr(self, "plan_key", (None,))[0]
+        if spans is None or key != local(period[0]).date():
+            return "", ""
+        hm = lambda t: "24:00" if local(t).date() > key else f"{local(t):%H:%M}"   # noqa: E731
+        texts = [f"{hm(a)}–{hm(b)}" for a, b in spans]
+        around = next((f"{hm(a)}–{hm(b)}" for a, b in spans if a <= period[0] < b), "")
+        day = "free all day" if len(spans) == 1 and local(spans[0][0]).hour == ReservationService.DAY_FROM \
+            and hm(spans[0][1]) == "24:00" else ("free " + ", ".join(texts[:3]) if texts else "booked all day")
+        return (f"free {around}" if around else ""), day
 
     def _draw_table(self) -> None:
         for w in self.table.winfo_children():
@@ -2916,16 +3069,82 @@ class BookingPage(StepPage):
         self.rows.remove(r)
         self._draw_table()
 
-    def _add_menu(self, event) -> None:
-        """'+ Add item' -> menu by kind (Devices / Glassware / Chemicals)."""
-        m = tk.Menu(self, tearoff=0, font=(FONT_FAMILY, 10))
-        for cat, label in (("DEVICE", "Devices"), ("GLASSWARE", "Glassware"), ("CHEMICAL", "Chemicals")):
-            sub = tk.Menu(m, tearoff=0, font=(FONT_FAMILY, 10))
-            for a in self.assets:
-                if a["category"] == cat:
-                    sub.add_command(label=f"{a['name']}  ({a['serial_no']})", command=lambda a=a: self._add(a))
-            m.add_cascade(label=label, menu=sub)
-        m.tk_popup(event.x_root, event.y_root)
+    def _add_menu(self, _event=None) -> None:
+        """'+ Add item' -> white rounded list (same look as the template list):
+        kind chips on top (Devices / Glassware / Chemicals), the items of that kind below."""
+        global _open_popup
+        if _open_popup is not None and _open_popup.winfo_exists() and \
+                getattr(_open_popup, "owner", None) is self.add_link:
+            _close_popup()                       # clicking "+ Add item" again closes it
+            return
+        _close_popup()
+        top = self.winfo_toplevel()
+        if not getattr(top, "_pill_binds", False):   # same close handlers as the pill menus
+            top.bind("<Button-1>", _click_outside, add="+")
+            top.bind("<Escape>", _close_popup, add="+")
+            top.bind("<MouseWheel>", _click_outside, add="+")
+            top.bind("<Configure>", lambda e: e.widget is top and _close_popup(), add="+")
+            top._pill_binds = True
+
+        k = self._get_widget_scaling()
+        row_h, rows, width = PillMenu.ROW, PillMenu.MAX_ROWS, 340
+        pop = ctk.CTkFrame(top, fg_color=WHITE, bg_color=WHITE, corner_radius=18, border_width=1,
+                           border_color=BORDER, width=width)
+        pop.owner = self.add_link
+        chips = ctk.CTkFrame(pop, fg_color="transparent")
+        chips.pack(fill="x", padx=10, pady=(10, 4))
+        body = ctk.CTkScrollableFrame(pop, fg_color=WHITE, corner_radius=0, height=rows * row_h,
+                                      width=width - 30)
+        body.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        added = {r["asset_id"] for r in self.rows}
+        kinds = (("DEVICE", "Devices"), ("GLASSWARE", "Glassware"), ("CHEMICAL", "Chemicals"))
+        buttons: dict[str, ctk.CTkButton] = {}
+
+        def pick(a: dict) -> None:
+            _close_popup()
+            self._add(a)
+
+        def show(cat: str) -> None:
+            for key, b in buttons.items():
+                on = key == cat
+                b.configure(fg_color=LGREEN if on else WHITE, border_color=MOSS if on else BORDER,
+                            text_color=DGREEN if on else TEXT, hover_color=LGREEN if on else FIELD)
+            for w in body.winfo_children():
+                w.destroy()
+            items = [a for a in self.assets if a["category"] == cat]
+            if not items:
+                text(body, "Nothing to add here.", 12, color=MUTED).pack(anchor="w", padx=10, pady=8)
+            for a in items:
+                done = a["asset_id"] in added
+                b = ctk.CTkButton(body, text=f"{short(a['name'], 30)}", anchor="w", height=row_h - 4,
+                                  corner_radius=14, fg_color=FIELD if done else "transparent",
+                                  hover_color=FIELD_HOVER if done else FIELD, text_color=TEXT,
+                                  font=font(13, bold=done), command=lambda a=a: pick(a))
+                b.pack(fill="x", pady=2)
+                if done:          # already in the list: green tick (like the chosen template)
+                    b.configure(state="disabled", text_color_disabled=TEXT)
+                    ctk.CTkLabel(b, text="", image=icon("check", MOSS, 16), fg_color=FIELD,
+                                 width=20).place(relx=1.0, x=-14, rely=0.5, anchor="e")
+            body._parent_canvas.yview_moveto(0)
+
+        for cat, label in kinds:
+            b = ctk.CTkButton(chips, text=label, height=30, corner_radius=15, border_width=1, width=40,
+                              font=font(12, bold=True), command=lambda c=cat: show(c))
+            b.pack(side="left", padx=(0, 6))
+            buttons[cat] = b
+        show("DEVICE")
+
+        # under "+ Add item", right edges in line; above it if there is no room below
+        pop.update_idletasks()
+        h = pop.winfo_reqheight()
+        right = self.add_link.winfo_rootx() - top.winfo_rootx() + self.add_link.winfo_width()
+        x = max(8 * k, right - width * k)
+        below = self.add_link.winfo_rooty() - top.winfo_rooty() + self.add_link.winfo_height() + 6 * k
+        above = self.add_link.winfo_rooty() - top.winfo_rooty() - h - 6 * k
+        y = below if below + h <= top.winfo_height() - 8 * k else above
+        pop.place(x=x / k, y=max(8 * k, y) / k)
+        pop.lift()
+        _open_popup = pop
 
     def _add(self, a: dict) -> None:
         if any(r["asset_id"] == a["asset_id"] for r in self.rows):
@@ -2952,25 +3171,45 @@ class BookingPage(StepPage):
                 want = -1
             unit = "ml" if r["unit"] == "ML" else "pcs"
             if r["category"] == "DEVICE":
-                ok_text = f"free {local(period[0]):%H:%M}–{local(period[1]):%H:%M}"
-                bad_text = "busy at that time"
+                # the device's own free times that day (from the database), not the typed time
+                around, day = self._free_text(r["asset_id"], period)
+                ok_text = ("free all day" if day == "free all day" else around) or "free at that time"
+                units = self._units(r["asset_id"])
+                if units > 1:        # e.g. 3 balances: how many of them are free at that time
+                    ok_text += f" · {fmt_qty(max(have, 0))} of {fmt_qty(units)} free"
+                bad_text = f"busy · {day}" if day else "busy at that time"
             else:
-                ok_text = bad_text = f"{fmt_qty(have)} {unit}"
+                ok_text = bad_text = f"{fmt_qty(max(have, 0))} {unit}"
             ok = 0 < want <= have
             label.configure(text=("✓ " + ok_text) if ok else ("✕ " + bad_text), text_color=MOSS if ok else CORAL)
             if not ok:
                 short_items.append((r, have, unit, want))
+        not_hourly = period is not None and (period[0].minute or period[1].minute)
         if period is None:
             self.warning.configure(text="Enter a date (DD/MM/YYYY) and a start / end time (HH:MM).")
+        elif not_hourly:
+            self.warning.configure(text="Devices and lab benches are booked by the hour. "
+                                        "Use whole hours, e.g. 14:00–16:00.")
         elif short_items:
             r, have, unit, want = short_items[0]
-            self.warning.configure(text=(f"{r['name']}: enter a quantity." if want <= 0 else
-                                         f"{r['name']}: only {fmt_qty(have)} {unit} available at that time. "
-                                         "Lower the quantity or pick another time."))
+            if want <= 0:
+                text_ = f"{r['name']}: enter a quantity."
+            elif r["category"] == "DEVICE":          # a device is free or busy, never "0 pcs"
+                day = self._free_text(r["asset_id"], period)[1]
+                text_ = (f"{r['name']} is already booked at that time. "
+                         + (f"That day it is {day}. " if day and day != "booked all day" else
+                            "It is booked all day. " if day else "") + "Pick another time.")
+            else:
+                text_ = (f"{r['name']}: only {fmt_qty(max(have, 0))} {unit} available at that time. "
+                         "Lower the quantity or pick another time.")
+            self.warning.configure(text=text_)
         else:
             self.warning.configure(text="")
-        bad = period is None or bool(short_items)
-        self.book_btn.configure(state="disabled" if bad else "normal", fg_color="#A9C29C" if bad else MOSS)
+        bad = period is None or bool(short_items) or bool(not_hourly)
+        # something is busy / not enough at that time -> red until it is fixed; no valid time -> pale green
+        color = CORAL if short_items else ("#A9C29C" if bad else MOSS)
+        self.book_btn.configure(state="disabled" if bad else "normal", fg_color=color,
+                                text_color_disabled=WHITE if short_items else "#E8EFE4")
 
     def _book(self) -> None:
         self.msg.hide()
@@ -2978,6 +3217,11 @@ class BookingPage(StepPage):
             start, end = parse_period(self.date.get(), self.start.get(), self.end.get())
         except AppError as exc:
             self.msg.show(str(exc), "error")
+            return
+        if (start, end) != getattr(self, "checked_period", None):
+            # the free benches / ✓ marks on the screen are for another time: check this time first
+            # check the new time first; _check() then shows any problem next to the Book button
+            self._time_changed()
             return
         t = self.templates.get(self.template.get())
         bench_id = self.bench_ids.get(self.bench.get())

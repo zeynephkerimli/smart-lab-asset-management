@@ -539,6 +539,39 @@ class ReservationService:
         avail = self._call(lambda: self.db.get_available_qty_many(ids, start, end))
         return {a: avail.get(a, 0.0) for a in ids}
 
+    DAY_FROM, DAY_TO, SLOT_MIN = 8, 24, 60      # device day plan: 08:00-24:00, hour by hour
+
+    @staticmethod
+    def check_whole_hours(start: datetime, end: datetime) -> None:
+        """Devices and lab benches are booked by the hour (Inventory: "booked by the hour"):
+        start and end must be full hours such as 14:00-16:00."""
+        if start.minute or end.minute or start.second or end.second:
+            raise AppError("Devices and lab benches are booked by the hour. "
+                           "Use whole hours, e.g. 14:00–16:00.", "empty")
+
+    def device_free_times(self, asset_ids, day: datetime) -> dict[int, list[tuple[datetime, datetime]]]:
+        """When is each device free on that day?  {asset_id: [(from, to), ...]} (08:00-24:00).
+        One query per hour for ALL devices together, so the booking form can say
+        "free 08:00-20:00, 22:00-24:00" instead of only "free / busy at the time you typed"."""
+        ids = list(dict.fromkeys(asset_ids))
+        if not ids:
+            return {}
+        first = day.replace(hour=self.DAY_FROM, minute=0, second=0, microsecond=0)
+        steps = (self.DAY_TO - self.DAY_FROM) * 60 // self.SLOT_MIN
+        free: dict[int, list[tuple[datetime, datetime]]] = {a: [] for a in ids}
+        for k in range(steps):
+            a_ = first + timedelta(minutes=k * self.SLOT_MIN)
+            b_ = a_ + timedelta(minutes=self.SLOT_MIN)
+            qty = self._call(lambda a_=a_, b_=b_: self.db.get_available_qty_many(ids, a_, b_))
+            for aid in ids:
+                if qty.get(aid, 0) >= 1:
+                    spans = free[aid]
+                    if spans and spans[-1][1] == a_:          # joins the free time before it
+                        spans[-1] = (spans[-1][0], b_)
+                    else:
+                        spans.append((a_, b_))
+        return free
+
     # ---- UNDERGRAD: Lab Sessions tab ------------------------------------
     def week_sessions(self, user: dict) -> list[dict]:
         today = datetime.now().astimezone().date()
@@ -587,6 +620,7 @@ class ReservationService:
             raise AppError("Purpose must be Research or Thesis.", "empty")
         if start < datetime.now().astimezone():
             raise AppError("This time is in the past. Please choose a later time.", "empty")
+        self.check_whole_hours(start, end)
         items: dict[int, float] = {}
         for r in rows:
             items[r["asset_id"]] = items.get(r["asset_id"], 0) + _number(r["qty"], r.get("unit", "PIECE"))
@@ -624,6 +658,7 @@ class ReservationService:
             raise AppError("Choose at least one lab bench for the students.", "empty")
         if start < datetime.now().astimezone():
             raise AppError("This time is in the past. Please choose a later time.", "empty")
+        self.check_whole_hours(start, end)            # lab benches are booked by the hour
         devices = [(m["asset_id"], m["qty"]) for m in self.template_materials(template_id)
                    if m["category"] == "DEVICE" and not is_bench(m["name"])]
         items = [(b, 1) for b in bench_ids] + devices
