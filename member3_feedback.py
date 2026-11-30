@@ -28,18 +28,32 @@ import customtkinter as ctk
 
 from feedback_service import (MAX_DESCRIPTION, MAX_TITLE, NEEDS_ASSET, STATUS_LABELS, STATUS_ORDER, TYPES,
                               FeedbackService, type_label)
-from inventory_common import AMBER as AMBER_TAG, GREEN as GREEN_TAG, GREY as GREY_TAG, RED as RED_TAG
+from inventory_common import AMBER as AMBER_TAG, GREEN as GREEN_TAG, GREY as GREY_TAG
 from inventory_common import badge, box
-from member3_screens import (SEP, SMALL_SIZE, TAG_SIZE, TEXT_SIZE, Member3Screen, card, card_title, columns, kv,
+from member3_screens import (SEP, SMALL_SIZE, TAG_SIZE, TEXT_SIZE, Member3Screen, card, card_title, columns,
                              list_item, local, note, status_line, stepper)
 from member3_screens import font
-from ui_screens import (FIELD, LGREEN, MOSS, MUTED, TEXT, WHITE, PillEntry, Segment, icon, pill_menu,
+from ui_screens import (AMBER, FIELD, FIELD_HOVER, LGREEN, MOSS, MUTED, PINK, SKY, TEXT, WHITE, PillEntry,
+                        icon, pill_menu,
                         primary_button, small_button)
 
 NO_ITEM = "No item"
-STATUS_TAGS = {"OPEN": RED_TAG, "IN_REVIEW": AMBER_TAG, "RESOLVED": GREEN_TAG}
+STATUS_TAGS = {"OPEN": ("#FBE4F2", "#A8327A"),      # pink, same as the "New" tab
+                "IN_REVIEW": AMBER_TAG, "RESOLVED": GREEN_TAG}
 TYPE_ICONS = {"FAULT_DAMAGE": "broken", "MATERIAL_REQUEST": "bottle",
               "SUGGESTION_COMPLAINT": "chat", "PETITION": "petition"}
+# Filter tabs of the Petitions page: colour of the selected tab. Same colours and order as the
+# role tags on the sign-in page (SKY, PINK, AMBER); Resolved uses the main green; "All" is grey.
+FILTER_COLORS = {
+    "Open": SKY,            # blue
+    "New": PINK,            # pink
+    "In review": AMBER,     # yellow
+    "Resolved": "#7FAE6B",       # the app's main green
+    "All": "#BDBDBD",       # grey
+}
+# The first and last tab sit 14 px from the capsule's ends so their square corners stay inside
+# the round ends of the capsule (with 4 px they stuck out as small points).
+TAB_PAD = {"Open": (14, 0), "All": (4, 14)}
 STEPS = ["Sent", "Lab Admin\nreviews it", "Resolved"]
 STEP_ACTIVE = {"OPEN": 1, "IN_REVIEW": 2, "RESOLVED": 3}          # index of the current step
 
@@ -71,6 +85,14 @@ def text_box(parent, value: str = "", height: int = 120) -> ctk.CTkTextbox:
     return t
 
 
+def info_row(parent, key: str, value: str) -> None:
+    """Grey row: bold label on the left, bold value on the right (detail panel)."""
+    r = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=17)
+    r.pack(fill="x", padx=18, pady=3)
+    ctk.CTkLabel(r, text=key, font=font(SMALL_SIZE, bold=True), text_color=MUTED).pack(side="left", padx=14, pady=6)
+    ctk.CTkLabel(r, text=value, font=font(TEXT_SIZE, bold=True), text_color=TEXT).pack(side="right", padx=14)
+
+
 def description_block(parent, r: dict) -> None:
     f = ctk.CTkFrame(parent, fg_color=FIELD, corner_radius=8)
     f.pack(fill="x", padx=18, pady=(10, 4))
@@ -90,10 +112,12 @@ class FeedbackBase(Member3Screen):
         return self.feedback
 
     def record_head(self, parent, r: dict, sender_view: bool) -> ctk.CTkFrame:
-        head = card_title(parent, r["title"], f"#{r['report_id']}{SEP}{type_label(r['type'])}{SEP}{sent_at(r)}",
-                          TYPE_ICONS.get(r["type"]))
+        head = card_title(parent, r["title"], icon_name=TYPE_ICONS.get(r["type"]))
         text, colors = status_tag(r["status"], sender_view)
         badge(head, text, colors, size=TAG_SIZE).pack(side="right")
+        ctk.CTkLabel(parent, text=f"#{r['report_id']}{SEP}{type_label(r['type'])}{SEP}{sent_at(r)}",
+                     font=font(SMALL_SIZE, bold=True), text_color=MUTED, anchor="w").pack(fill="x", padx=18,
+                                                                                          pady=(2, 0))
         return head
 
 
@@ -151,7 +175,7 @@ class FeedbackScreen(FeedbackBase):
                      ).pack(side="right", padx=(0, 8))
         stepper(c, STEPS, STEP_ACTIVE.get(r["status"], 0))
         if r.get("asset_name"):
-            kv(c, "Item", r["asset_name"])
+            info_row(c, "Item", r["asset_name"])
         description_block(c, r)
         if r["status"] == "RESOLVED":
             status_line(c, "The Lab Admin resolved this record.", "ok")
@@ -263,13 +287,12 @@ class PetitionsScreen(FeedbackBase):
             self.selected_record = rows[0]["report_id"] if rows else None
 
         bar = box(self.body)
-        bar.pack(fill="x", pady=(4, 0))
-        labels = {name: f"{name} ({sum(counts[s] for s in st)})" for name, st in self.FILTERS}
-        seg = Segment(bar, list(labels.values()),
-                      command=lambda v: self.set_filter(next(k for k, t in labels.items() if t == v)))
-        seg.set(labels[self.filter])
-        seg.configure(width=640)
-        seg.pack(side="left")
+        bar.pack(fill="x", pady=(6, 14))                 # space between the tabs and the panels
+        # one grey capsule; the selected tab is a coloured pill inside it
+        capsule = ctk.CTkFrame(bar, fg_color=FIELD, corner_radius=24, height=48)
+        capsule.pack(side="left")
+        for name, st in self.FILTERS:
+            self.filter_tab(capsule, name, sum(counts[s] for s in st))
         ctk.CTkLabel(bar, text=f"{counts['OPEN']} new{SEP}{counts['IN_REVIEW']} in review{SEP}"
                                f"{counts['RESOLVED']} resolved",
                      font=font(SMALL_SIZE), text_color=MUTED).pack(side="right")
@@ -295,6 +318,15 @@ class PetitionsScreen(FeedbackBase):
             card_title(empty, "No record selected", "Choose a record on the left.")
             box(empty, height=14).pack()
 
+    def filter_tab(self, capsule, name: str, count: int) -> None:
+        """One tab inside the grey capsule. Selected: a round pill in its colour; others: plain text."""
+        on = name == self.filter
+        ctk.CTkButton(capsule, text=f"{name} ({count})", height=40, width=150, corner_radius=20,
+                      font=font(TEXT_SIZE + 1, bold=True), text_color=TEXT,
+                      fg_color=FILTER_COLORS[name] if on else FIELD,
+                      hover_color=FILTER_COLORS[name] if on else FIELD_HOVER,
+                      command=lambda: self.set_filter(name)).pack(side="left", pady=4, padx=TAB_PAD.get(name, (4, 0)))
+
     def set_filter(self, name: str) -> None:
         self.filter, self.selected_record = name, None
         self.message.hide()
@@ -309,10 +341,10 @@ class PetitionsScreen(FeedbackBase):
         c = card(parent)
         self.record_head(c, r, sender_view=False)
         stepper(c, STEPS, STEP_ACTIVE.get(r["status"], 0))
-        kv(c, "From", r["full_name"])
-        kv(c, "Type", type_label(r["type"]))
-        kv(c, "Item", r.get("asset_name") or "—")
-        kv(c, "Sent", sent_at(r))
+        info_row(c, "From", r["full_name"])
+        info_row(c, "Type", type_label(r["type"]))
+        info_row(c, "Item", r.get("asset_name") or "—")
+        info_row(c, "Sent", sent_at(r))
         description_block(c, r)
 
         if r["status"] != "RESOLVED":                  # (an empty frame would leave a big gap)
