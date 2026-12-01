@@ -621,6 +621,13 @@ class ReservationService:
         if start < datetime.now().astimezone():
             raise AppError("This time is in the past. Please choose a later time.", "empty")
         self.check_whole_hours(start, end)
+        ids = [r["asset_id"] for r in rows] + ([bench_id] if bench_id else [])
+        broken = [f"{a['name']} ({a['status'].lower()})"
+                  for a in (self._call(lambda: self.db.get_assets_by_ids(ids)) if ids else [])
+                  if a.get("status", "ACTIVE") != "ACTIVE"]
+        if broken:   # FR-04 / BR-03: maintenance / faulty assets cannot be reserved
+            raise AppError("Cannot be booked right now: " + ", ".join(broken)
+                           + ". Remove it from the list.", "empty")
         items: dict[int, float] = {}
         for r in rows:
             items[r["asset_id"]] = items.get(r["asset_id"], 0) + _number(r["qty"], r.get("unit", "PIECE"))
