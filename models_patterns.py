@@ -204,6 +204,21 @@ def split_items(items: list[dict]) -> tuple[str, list[tuple[str, str]]]:
     return bench, rows
 
 
+def session_materials(session_items: list[dict], template_mats: list[dict]) -> list[tuple[str, str]]:
+    """What each student of a lab session gets: [('NaOH 0.1 M', '50 ml'), ...].
+    v17: the instructor can edit the template's list when creating the session; the edited
+    list is saved as the session's own items (devices + glassware + chemicals, quantity per
+    student). Older sessions only have benches + devices -> the template's list is used."""
+    own = [i for i in session_items if not is_bench(i.get("name", ""))]
+    if any(i.get("category") != "DEVICE" for i in own):
+        return split_items(own)[1]
+    return split_items(template_mats)[1]
+
+
+def has_own_materials(session_items: list[dict]) -> bool:
+    return any(not is_bench(i.get("name", "")) and i.get("category") != "DEVICE" for i in session_items)
+
+
 class HomeService:
     """«control» Collects the Home page data for each role and runs the Home buttons.
     Every database call goes through database.py (shares AuthService's connection)."""
@@ -270,8 +285,10 @@ class HomeService:
         # ONE query for the materials of all templates on the cards
         mats = self._call(lambda: self.db.get_template_materials_many(
             {s["template_id"] for s in sessions}))
+        s_items = self._call(lambda: self.db.get_reservation_items_many(
+            [s["session_id"] for s in sessions]))
         for s in sessions:
-            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
+            s["materials"] = session_materials(s_items.get(s["session_id"], []), mats.get(s["template_id"], []))
         return {"recents": recents, "recents_total": total, "grid": sessions}
 
     def _graduate(self, user: dict) -> dict:
@@ -359,7 +376,7 @@ class HomeService:
         for s in sessions:
             items = s_items.get(s["session_id"], [])
             s["total_benches"] = sum(1 for i in items if is_bench(i["name"]))
-            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
+            s["materials"] = session_materials(items, mats.get(s["template_id"], []))
             s["pending"] = pending_per_session.get(s["session_id"], 0)
             s["reported"] = 0
             if s["status"] == "CHECKED_IN":
@@ -376,8 +393,10 @@ class HomeService:
         sessions = self._call(lambda: self.db.get_week_sessions(user["user_id"]))
         mats = self._call(lambda: self.db.get_template_materials_many(
             {s["template_id"] for s in sessions}))
+        s_items = self._call(lambda: self.db.get_reservation_items_many(
+            [s["session_id"] for s in sessions]))
         for s in sessions:
-            s["materials"] = split_items(mats.get(s["template_id"], []))[1]
+            s["materials"] = session_materials(s_items.get(s["session_id"], []), mats.get(s["template_id"], []))
         # in progress first, then upcoming (soonest first), finished ones last
         order = {"CHECKED_IN": 0, "APPROVED": 1, "COMPLETED": 2}
         sessions.sort(key=lambda s: (order.get(s["status"], 9), s["start_time"]))
@@ -388,9 +407,45 @@ class HomeService:
                      bench_id: Optional[int] = None) -> dict:
         if not full_name.strip() or not email.strip():
             raise AppError("Please enter your full name and e-mail.", "empty")
-        return self._call(lambda: self.db.join_session(user["user_id"], session_id,
-                                                       full_name.strip(), email.strip(),
-                                                       bench_id=bench_id))
+        items = self._call(lambda: self.db.get_reservation_items(session_id))
+        if not has_own_materials(items):     # older session: Member 1's join (template materials)
+            return self._call(lambda: self.db.join_session(user["user_id"], session_id,
+                                                           full_name.strip(), email.strip(),
+                                                           bench_id=bench_id))
+        return self._call(lambda: self._join_own_list(user, session_id, full_name, email, bench_id, items))
+
+    def _join_own_list(self, user: dict, session_id: int, full_name: str, email: str,
+                       bench_id: Optional[int], items: list[dict]) -> dict:
+        """Same steps as database.join_session, but the student gets the materials the
+        instructor saved in the session (not the template's default list)."""
+        from database import _normalize_text
+        if user["role"] != "UNDERGRAD":
+            raise AppError("Only undergraduate students join lab sessions.", "empty")
+        if (_normalize_text(full_name) != _normalize_text(user["full_name"])
+                or email.strip().lower() != (user.get("email") or "").lower()):
+            raise AppError("Name or e-mail does not match your account.", "empty")
+        session = self.db.get_reservation(session_id)
+        if session is None or session["session_id"] is not None or session["purpose"] != "COURSE":
+            raise AppError(f"Lab session #{session_id} not found.", "empty")
+        members = [m for m in self.db.get_session_members(session_id) if m["status"] in ACTIVE_MEMBER]
+        taken = {i["asset_id"] for its in self.db.get_reservation_items_many(
+                     [m["reservation_id"] for m in members]).values() for i in its}
+        free = sorted((i for i in items if is_bench(i["name"]) and i["asset_id"] not in taken),
+                      key=lambda i: i["name"])
+        if bench_id is None:
+            if not free:
+                raise AppError("This lab session is full (no free bench).", "empty")
+            bench = free[0]
+        else:
+            bench = next((b for b in free if b["asset_id"] == bench_id), None)
+            if bench is None:
+                raise AppError("This bench is not part of the session or is already taken.", "empty")
+        mats = [(i["asset_id"], i["requested_qty"]) for i in items
+                if not is_bench(i["name"]) and i["category"] != "DEVICE"]   # devices belong to the session
+        res = self.db.create_reservation(user["user_id"], session["template_id"], "COURSE",
+                                         session["start_time"], session["end_time"],
+                                         [(bench["asset_id"], 1)] + mats, session_id=session_id)
+        return {**res, "bench_id": bench["asset_id"], "bench": bench["name"]}
 
     def approve(self, user: dict, reservation_id: int) -> dict:
         return self._call(lambda: self.db.approve_reservation(reservation_id, user["user_id"]))
@@ -581,8 +636,10 @@ class ReservationService:
                 s["week"] = week
                 out.append(s)
         self._prefetch_materials(s["template_id"] for s in out)
+        s_items = self._call(lambda: self.db.get_reservation_items_many([s["session_id"] for s in out]))
         for s in out:
-            s["materials"] = split_items(self.template_materials(s["template_id"]))[1]
+            s["materials"] = session_materials(s_items.get(s["session_id"], []),
+                                               self.template_materials(s["template_id"]))
         return out
 
     def session_detail(self, user: dict, session: dict) -> dict:
@@ -597,14 +654,18 @@ class ReservationService:
         items = all_items.get(sid, [])
         benches = [{"asset_id": i["asset_id"], "name": i["name"], "state": "free"}
                    for i in items if is_bench(i["name"])]
-        devices = [i["name"] for i in items if not is_bench(i["name"])]
+        devices = [i["name"] for i in items if not is_bench(i["name"]) and i["category"] == "DEVICE"]
         by_id = {b["asset_id"]: b for b in benches}
         for m in members:
             for it in all_items.get(m["reservation_id"], []):
                 if it["asset_id"] in by_id:
                     by_id[it["asset_id"]]["state"] = ("mine" if m["user_id"] == user["user_id"]
                                                       else "taken")
-        mats = [m for m in self.template_materials(session["template_id"]) if m["category"] != "DEVICE"]
+        if has_own_materials(items):      # v17: the list the instructor saved in the session
+            mats = [{**i, "qty": i["requested_qty"]} for i in items
+                    if not is_bench(i["name"]) and i["category"] != "DEVICE"]
+        else:
+            mats = [m for m in self.template_materials(session["template_id"]) if m["category"] != "DEVICE"]
         materials = [(m["name"], m["category"].title(), fmt_qty(m["qty"], m["unit"])) for m in mats]
         return {"benches": benches, "materials": materials, "devices": devices}
 
@@ -658,7 +719,11 @@ class ReservationService:
     # ---- INSTRUCTOR: Lab Sessions tab -------------------------------------
     def create_session(self, user: dict, template_id: Optional[int], start: datetime,
                        end: datetime, room: str, target_group: str,
-                       class_year: Optional[int], bench_ids: list[int]) -> dict:
+                       class_year: Optional[int], bench_ids: list[int],
+                       materials: Optional[list[dict]] = None) -> dict:
+        """materials (v17): the list the instructor edited on the form,
+        [{"asset_id", "name", "category", "unit", "qty": text}] = quantity PER STUDENT
+        (devices: per session). None -> the template's list as before."""
         if not template_id:
             raise AppError("Please choose an experiment template.", "empty")
         if not bench_ids:
@@ -666,13 +731,36 @@ class ReservationService:
         if start < datetime.now().astimezone():
             raise AppError("This time is in the past. Please choose a later time.", "empty")
         self.check_whole_hours(start, end)            # lab benches are booked by the hour
-        devices = [(m["asset_id"], m["qty"]) for m in self.template_materials(template_id)
-                   if m["category"] == "DEVICE" and not is_bench(m["name"])]
-        items = [(b, 1) for b in bench_ids] + devices
+        if materials is None:
+            devices = [(m["asset_id"], m["qty"]) for m in self.template_materials(template_id)
+                       if m["category"] == "DEVICE" and not is_bench(m["name"])]
+            items = [(b, 1) for b in bench_ids] + devices
+        else:
+            items = [(b, 1) for b in bench_ids] + self._session_items(template_id, materials)
         return self._call(lambda: self.db.create_reservation(
             user["user_id"], template_id, "COURSE", start, end, items,
             room=room or None, target_group=(target_group or "").strip() or None,
             target_class_year=class_year))
+
+    def _session_items(self, template_id: int, materials: list[dict]) -> list[tuple[int, float]]:
+        """Checks the edited list and turns it into (asset_id, qty) pairs."""
+        qty: dict[int, float] = {}
+        for m in materials:
+            if is_bench(m.get("name", "")):
+                continue
+            qty[m["asset_id"]] = qty.get(m["asset_id"], 0) + _number(m["qty"], m.get("unit", "PIECE"))
+        if not any(m.get("category") != "DEVICE" for m in materials if m["asset_id"] in qty):
+            # nothing for the students: keep at least one glassware / chemical
+            # (otherwise the students would silently get the template's list)
+            if any(m["category"] != "DEVICE" for m in self.template_materials(template_id)):
+                raise AppError("Keep at least one glassware or chemical for the students.", "empty")
+        broken = [f"{a['name']} ({a['status'].lower()})"
+                  for a in (self._call(lambda: self.db.get_assets_by_ids(list(qty))) if qty else [])
+                  if a.get("status", "ACTIVE") != "ACTIVE"]
+        if broken:
+            raise AppError("Cannot be used right now: " + ", ".join(broken) + ". Remove it from the list.",
+                           "empty")
+        return list(qty.items())
 
     def instructor_sessions(self, user: dict, days_back: int = 0) -> list[dict]:
         since = (datetime.now().astimezone() - timedelta(days=days_back)).date()

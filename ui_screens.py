@@ -3282,17 +3282,19 @@ class InstructorSessionsPage(StepPage):
         self.wanted_template = template
         self.selected: set[int] = set()
         self.busy_ids: set[int] = set()
-        self.materials: list[dict] = []
         text(self.form, "Create a lab session", 20, bold=True).pack(anchor="w", padx=26, pady=(18, 6))
         self.body = ctk.CTkFrame(self.form, fg_color="transparent")
         self.body.pack(fill="both", expand=True, padx=26, pady=(0, 18))
         text(self.body, "Loading…", 13, color=MUTED).pack(anchor="w")
         logic = self.app.reservations
-        self.app.run_task(lambda: (logic.templates(), logic.all_benches(), logic.instructor_sessions(self.user)),
+        self.rows: list[dict] = []          # v17: the editable materials list
+        self.avail: dict[int, float] = {}
+        self.app.run_task(lambda: (logic.templates(), logic.all_benches(), logic.instructor_sessions(self.user),
+                                   logic.assets()),
                           self._loaded, self.failed, owner=self)
 
     def _loaded(self, data) -> None:
-        templates, benches, sessions = data
+        templates, benches, sessions, self.assets = data
         self.templates = {t["name"]: t for t in templates}
         self.benches = benches
         for w in self.body.winfo_children():
@@ -3325,9 +3327,11 @@ class InstructorSessionsPage(StepPage):
         self.group = PillEntry(b, "e.g. Chemistry 2nd year, Fall")
         self.group.grid(row=5, column=1, sticky="ew", padx=(16, 0), pady=(4, 14))
         self.year = Segment(b, ["All", "1", "2", "3", "4"], command=lambda _v: self._update_note())
-        for button in self.year.buttons.values():
+        last = len(self.year.buttons) - 1
+        for i, button in enumerate(self.year.buttons.values()):
             button.configure(width=20)
-            button.pack_configure(padx=1)
+            # keep the wider gap at both ends, otherwise the end buttons cover the rounded corners
+            button.pack_configure(padx=(7 if i == 0 else 1, 7 if i == last else 1))
         self.year.grid(row=5, column=2, sticky="ew", padx=(16, 0), pady=(4, 14))
 
         lower = ctk.CTkFrame(b, fg_color="transparent")
@@ -3344,9 +3348,16 @@ class InstructorSessionsPage(StepPage):
         self.bench_note.pack(anchor="w")
         right = ctk.CTkFrame(lower, fg_color="transparent")
         right.grid(row=0, column=1, sticky="new")
-        text(right, "Materials per student (template)", 14, bold=True).pack(anchor="w")
+        head = ctk.CTkFrame(right, fg_color="transparent")
+        head.pack(fill="x")
+        text(head, "Materials per student", 14, bold=True).pack(side="left")
+        text(head, " · from the template, editable", 12, color=MUTED).pack(side="left")
+        self.add_link = link(head, "+ Add item", lambda: None, size=13, underline=False)
+        self.add_link.pack(side="right")
+        self.add_link.bind("<Button-1>", self._add_menu)
         self.mat_box = ctk.CTkFrame(right, fg_color="transparent")
         self.mat_box.pack(fill="x", pady=(4, 0))
+        self.mat_box.grid_columnconfigure(0, weight=1)
 
         bottom = ctk.CTkFrame(b, fg_color="transparent")
         bottom.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(16, 0))
@@ -3386,25 +3397,126 @@ class InstructorSessionsPage(StepPage):
             return
 
         def done(materials: list[dict]) -> None:
-            self.materials = materials
-            for w in self.mat_box.winfo_children():
-                w.destroy()
-            for m in materials:
-                if is_bench(m["name"]):
-                    continue
-                r = ctk.CTkFrame(self.mat_box, fg_color="transparent", height=34)
-                r.pack(fill="x")
-                r.pack_propagate(False)
-                ok = m["status"] == "ACTIVE"
-                ctk.CTkLabel(r, text="", image=icon("check" if ok else "close", MOSS if ok else CORAL, 13),
-                             width=18).pack(side="right", padx=(10, 8))
-                text(r, fmt_qty(m["qty"], m["unit"]), 13).pack(side="right")
-                kind = " (device, 1 per session)" if m["category"] == "DEVICE" else ""
-                text(r, short(m["name"], 26) + kind, 13).pack(side="left", padx=10)
-                ctk.CTkFrame(self.mat_box, fg_color=FIELD, height=1, corner_radius=0).pack(fill="x")
-            self._update_preview()
+            # the template only fills the list; the instructor can change it below
+            self.rows = [{"asset_id": m["asset_id"], "name": m["name"], "category": m["category"],
+                          "unit": m["unit"], "qty": fmt_qty(m["qty"]), "status": m.get("status", "ACTIVE")}
+                         for m in materials if not is_bench(m["name"])]
+            self._load_avail()
         self.app.run_task(lambda: self.app.reservations.template_materials(t["template_id"]),
                           done, self.failed, owner=self)
+
+    def _load_avail(self) -> None:
+        """How much of every item is free at the chosen time (one query)."""
+        self._draw_rows()
+        period = self._period()
+        ids = [r["asset_id"] for r in self.rows]
+        if period is None or not ids:
+            return
+
+        def done(avail) -> None:
+            if self._period() == period:
+                self.avail = avail
+                self._check_rows()
+        self.app.run_task(lambda: self.app.reservations.availability(ids, *period), done,
+                          lambda _e: None, owner=self)
+
+    def _draw_rows(self) -> None:
+        box = self.mat_box
+        for w in box.winfo_children():
+            w.destroy()
+        for col, title in enumerate(("Item", "Per student", "Available then", "")):
+            text(box, title, 12, bold=True, color=MUTED).grid(row=0, column=col, sticky="w",
+                                                             padx=(10 if col == 0 else 0, 8), pady=(0, 2))
+        ctk.CTkFrame(box, fg_color=BORDER, height=1, corner_radius=0).grid(row=1, column=0, columnspan=4,
+                                                                          sticky="ew")
+        self.status_labels = {}
+        for i, r in enumerate(self.rows):
+            base = 2 + i * 2
+            names = ctk.CTkFrame(box, fg_color="transparent")
+            names.grid(row=base, column=0, sticky="w", padx=10, pady=3)
+            text(names, short(r["name"], 20), 13, bold=True, height=18).pack(anchor="w")
+            kind = "Device · 1 per session" if r["category"] == "DEVICE" else r["category"].title()
+            text(names, kind, 11, color=MUTED, height=14).pack(anchor="w")
+            qty = ctk.CTkEntry(box, width=72, height=30, corner_radius=15, border_width=0, fg_color=FIELD,
+                               text_color=TEXT, font=font(13), justify="center")
+            qty.insert(0, r["qty"] + (" ml" if r["unit"] == "ML" else ""))
+            qty.grid(row=base, column=1, sticky="w", padx=(0, 16))
+            qty.bind("<KeyRelease>", lambda _e, r=r, q=qty: self._qty_changed(r, q), add="+")
+            status = text(box, "…", 12, bold=True, color=MUTED, width=140)
+            status.grid(row=base, column=2, sticky="w")
+            self.status_labels[r["asset_id"]] = status
+            ctk.CTkButton(box, text="", image=icon("trash", MUTED, 15), width=30, height=28,
+                          fg_color="transparent", hover_color=FIELD, corner_radius=14,
+                          command=lambda r=r: self._remove(r)).grid(row=base, column=3, padx=(6, 4))
+            ctk.CTkFrame(box, fg_color=FIELD, height=1, corner_radius=0).grid(row=base + 1, column=0,
+                                                                             columnspan=4, sticky="ew")
+        if not self.rows:
+            text(box, "No materials. Choose a template or press + Add item.", 12,
+                 color=MUTED).grid(row=2, column=0, columnspan=4, sticky="w", padx=10, pady=8)
+        self._check_rows()
+
+    def _qty_changed(self, r: dict, entry) -> None:
+        r["qty"] = entry.get().replace("ml", "").strip()
+        self._check_rows()
+
+    def _remove(self, r: dict) -> None:
+        self.rows.remove(r)
+        self._draw_rows()
+
+    def _add_menu(self, event=None) -> None:
+        BookingPage._add_menu(self, event)      # the same rounded "+ Add item" list as on Bookings
+
+    def _add(self, a: dict) -> None:
+        if any(r["asset_id"] == a["asset_id"] for r in self.rows):
+            return
+        self.rows.append({"asset_id": a["asset_id"], "name": a["name"], "category": a["category"],
+                          "unit": a["unit"], "qty": "1", "status": a.get("status", "ACTIVE")})
+        self._load_avail()
+
+    def _check_rows(self) -> None:
+        """✓ / ✕ per item: glassware + chemicals are needed once PER STUDENT (= per bench),
+        a device once per session. Create stays red while something is missing."""
+        self.problems = []
+        n = max(len(self.selected), 1)
+        period = self._period()
+        for r in self.rows:
+            label = self.status_labels.get(r["asset_id"])
+            if label is None:
+                continue
+            st = r.get("status", "ACTIVE")
+            if st != "ACTIVE":
+                word = {"MAINTENANCE": "under maintenance", "FAULTY": "faulty"}.get(st, st.lower())
+                label.configure(text=f"✕ {word}", text_color=CORAL)
+                self.problems.append(f"{r['name']} is {word}. Remove it from the list.")
+                continue
+            try:
+                want = float(r["qty"].replace(",", "."))
+            except ValueError:
+                want = -1
+            if want <= 0 or (r["unit"] == "PIECE" and want != int(want)):
+                label.configure(text="✕ enter a quantity", text_color=CORAL)
+                self.problems.append(f"{r['name']}: enter a valid quantity.")
+                continue
+            if period is None or r["asset_id"] not in self.avail:
+                label.configure(text="…", text_color=MUTED)
+                continue
+            have = max(self.avail[r["asset_id"]], 0)
+            unit = "ml" if r["unit"] == "ML" else "pcs"
+            if r["category"] == "DEVICE":
+                ok = have >= want
+                label.configure(text="✓ free at that time" if ok else "✕ busy at that time",
+                                text_color=MOSS if ok else CORAL)
+                if not ok:
+                    self.problems.append(f"{r['name']} is already booked at that time.")
+            else:
+                need = want * n
+                ok = have >= need
+                label.configure(text=f"{'✓' if ok else '✕'} {fmt_qty(have)} {unit} (need {fmt_qty(need)})",
+                                text_color=MOSS if ok else CORAL)
+                if not ok:
+                    self.problems.append(f"{r['name']}: {n} students need {fmt_qty(need)} {unit}, "
+                                         f"only {fmt_qty(have)} {unit} available then.")
+        self._update_preview()
 
     def _time_changed(self) -> None:
         period = self._period()
@@ -3419,6 +3531,7 @@ class InstructorSessionsPage(StepPage):
                 self.selected = set(free_ids)
             self.selected -= self.busy_ids
             self._paint_benches()
+            self._load_avail()
         self.app.run_task(lambda: self.app.reservations.free_benches(*period), done, self.failed, owner=self)
 
     def _paint_benches(self) -> None:
@@ -3441,11 +3554,21 @@ class InstructorSessionsPage(StepPage):
     def _toggle(self, asset_id: int) -> None:
         self.selected.symmetric_difference_update({asset_id})
         self._paint_benches()
+        self._check_rows()          # "need" = quantity x number of benches
 
     def _update_note(self) -> None:
         y = self.year.get()
         who = "Undergraduates of every class year" if y == "All" else f"Undergraduates of class year {y}"
-        self.note.configure(text=f"{who} will see this session and can ask to join.")
+        problems = getattr(self, "problems", [])
+        period = self._period()
+        if period is not None and period[0] < datetime.now().astimezone():
+            problems = ["This time is in the past. Please choose a later date or time."] + problems
+        if problems:
+            self.note.configure(text=problems[0], text_color=CORAL)
+        else:
+            self.note.configure(text=f"{who} will see this session and can ask to join.", text_color=MUTED)
+        self.create_btn.configure(state="disabled" if problems else "normal",
+                                  fg_color=CORAL if problems else MOSS, text_color_disabled=WHITE)
 
     def _update_preview(self) -> None:
         self._update_note()
@@ -3459,8 +3582,8 @@ class InstructorSessionsPage(StepPage):
         card.line(short(self.user["full_name"], card.chars + 4), 10, color=MUTED)
         n = len(self.selected)
         card.benches(0, n)
-        mats = [(m["name"], fmt_qty(m["qty"], m["unit"])) for m in self.materials
-                if m["category"] != "DEVICE"]
+        mats = [(r["name"], r["qty"] + (" ml" if r["unit"] == "ML" else "")) for r in self.rows
+                if r["category"] != "DEVICE"]
         card.materials(mats, 2)
         card.finish((f"{n} bench{'es' if n != 1 else ''} free", MOSS if n else CORAL),
                     [("Join", lambda: None, False)])
@@ -3488,7 +3611,8 @@ class InstructorSessionsPage(StepPage):
             self.create_btn.configure(state="normal", text="Create session")
             self.msg.show(str(exc), "error")
         self.app.run_task(lambda: self.app.reservations.create_session(
-            self.user, t and t["template_id"], start, end, self.room.get(), self.group.get(), year, benches),
+            self.user, t and t["template_id"], start, end, self.room.get(), self.group.get(), year, benches,
+            materials=[dict(r) for r in self.rows]),
             ok, fail, owner=self)
 
 
