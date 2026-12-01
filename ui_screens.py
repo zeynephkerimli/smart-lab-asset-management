@@ -2941,12 +2941,13 @@ class BookingPage(StepPage):
 
         def done(materials: list[dict]) -> None:
             self.rows = [{"asset_id": m["asset_id"], "name": m["name"], "category": m["category"],
-                          "unit": m["unit"], "qty": fmt_qty(m["qty"])}
+                          "unit": m["unit"], "qty": fmt_qty(m["qty"]), "status": m.get("status", "ACTIVE")}
                          for m in materials if not is_bench(m["name"])]
             if extra and not is_bench(extra.get("name", "")) and \
                     all(r["asset_id"] != extra["asset_id"] for r in self.rows):
                 self.rows.append({"asset_id": extra["asset_id"], "name": extra["name"],
-                                  "category": extra["category"], "unit": extra["unit"], "qty": "1"})
+                                  "category": extra["category"], "unit": extra["unit"], "qty": "1",
+                                  "status": extra.get("status", "ACTIVE")})
             self._time_changed()
         if t is None:
             done([])
@@ -3116,6 +3117,16 @@ class BookingPage(StepPage):
                 text(body, "Nothing to add here.", 12, color=MUTED).pack(anchor="w", padx=10, pady=8)
             for a in items:
                 done = a["asset_id"] in added
+                st = a.get("status", "ACTIVE")
+                if st != "ACTIVE" and not done:     # under maintenance / faulty: shown, but cannot be added
+                    label, color = ASSET_STATUS.get(st, (st.title(), CORAL))
+                    b = ctk.CTkButton(body, text=f"{short(a['name'], 24)}", anchor="w", height=row_h - 4,
+                                      corner_radius=14, fg_color="transparent", text_color_disabled=MUTED,
+                                      font=font(13), state="disabled")
+                    b.pack(fill="x", pady=2)
+                    ctk.CTkLabel(b, text=label, font=font(11, bold=True), text_color=color, fg_color=WHITE,
+                                 height=18).place(relx=1.0, x=-12, rely=0.5, anchor="e")
+                    continue
                 b = ctk.CTkButton(body, text=f"{short(a['name'], 30)}", anchor="w", height=row_h - 4,
                                   corner_radius=14, fg_color=FIELD if done else "transparent",
                                   hover_color=FIELD_HOVER if done else FIELD, text_color=TEXT,
@@ -3150,16 +3161,23 @@ class BookingPage(StepPage):
         if any(r["asset_id"] == a["asset_id"] for r in self.rows):
             return
         self.rows.append({"asset_id": a["asset_id"], "name": a["name"], "category": a["category"],
-                          "unit": a["unit"], "qty": "1"})
+                          "unit": a["unit"], "qty": "1", "status": a.get("status", "ACTIVE")})
         self._time_changed()
 
     def _check(self) -> None:
         """Green ✓ / red ✕ per row; Book is disabled while something is short."""
         period = self._period()
         short_items = []
+        not_active = []          # items under maintenance / faulty: they cannot be booked at all
         for r in self.rows:
             label = self.status_labels.get(r["asset_id"])
             if label is None:
+                continue
+            st = r.get("status", "ACTIVE")
+            if st != "ACTIVE":
+                word = {"MAINTENANCE": "under maintenance", "FAULTY": "faulty"}.get(st, st.lower())
+                label.configure(text=f"✕ {word}", text_color=CORAL)
+                not_active.append((r, word))
                 continue
             if period is None or r["asset_id"] not in self.avail:
                 label.configure(text="…", text_color=MUTED)
@@ -3185,8 +3203,15 @@ class BookingPage(StepPage):
             if not ok:
                 short_items.append((r, have, unit, want))
         not_hourly = period is not None and (period[0].minute or period[1].minute)
+        in_past = period is not None and period[0] < datetime.now().astimezone()
         if period is None:
             self.warning.configure(text="Enter a date (DD/MM/YYYY) and a start / end time (HH:MM).")
+        elif in_past:
+            self.warning.configure(text="This time is in the past. Please choose a later date or time.")
+        elif not_active:
+            r, word = not_active[0]
+            self.warning.configure(text=f"{r['name']} is {word} and cannot be booked. "
+                                        "Remove it from the list (trash icon).")
         elif not_hourly:
             self.warning.configure(text="Devices and lab benches are booked by the hour. "
                                         "Use whole hours, e.g. 14:00–16:00.")
@@ -3205,11 +3230,12 @@ class BookingPage(StepPage):
             self.warning.configure(text=text_)
         else:
             self.warning.configure(text="")
-        bad = period is None or bool(short_items) or bool(not_hourly)
-        # something is busy / not enough at that time -> red until it is fixed; no valid time -> pale green
-        color = CORAL if short_items else ("#A9C29C" if bad else MOSS)
+        problem = bool(short_items) or bool(not_active) or bool(in_past)
+        bad = period is None or problem or bool(not_hourly)
+        # busy / not enough / maintenance / past -> red until it is fixed; no valid time -> pale green
+        color = CORAL if problem else ("#A9C29C" if bad else MOSS)
         self.book_btn.configure(state="disabled" if bad else "normal", fg_color=color,
-                                text_color_disabled=WHITE if short_items else "#E8EFE4")
+                                text_color_disabled=WHITE if problem else "#E8EFE4")
 
     def _book(self) -> None:
         self.msg.hide()
